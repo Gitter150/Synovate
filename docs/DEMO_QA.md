@@ -18,19 +18,7 @@ It reviews undergraduate computing project synopses against a rubric, compares p
 
 ## How does LangGraph organize the workflow?
 
-```mermaid
-flowchart TD
-    Upload([Submit synopsis]) --> Intake[Interpret original PDF]
-    Intake --> Plan[Plan discovery]
-    Plan --> Discover[Discover related work]
-    Discover --> Acquire[Inspect source evidence]
-    Acquire --> Compare[Compare contributions]
-    Compare -->|Bounded refinement| Discover
-    Compare -->|Continue| Counter[Challenge recommendations]
-    Counter --> Assess[Apply rubric]
-    Assess --> Verify[Verify citations, findings, and repair scope]
-    Verify --> Report[Build PDF and Word reports]
-```
+![Synovate LangGraph workflow from synopsis upload to PDF and Word reports, with an optional loop from comparison back to discovery](synovate-workflow.png)
 
 LangGraph checkpoints state between stages. A local worker processes one evaluation at a time. The browser and terminal can submit to the same API. The comparison stage can request one further discovery round when the workflow budget allows it.
 
