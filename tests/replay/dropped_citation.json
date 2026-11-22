@@ -1,0 +1,321 @@
+{
+  "original_run_prefix": "decf2039",
+  "input_sha256": "09b74727164ebe615326a58155aeee79c8f4093eb200057683d7354b416bec56",
+  "citations": [
+    {
+      "id": "replay:S3",
+      "access": "verified_passage",
+      "passage": "3. Automatically select thresholds and rank detectors.",
+      "locator": 1
+    },
+    {
+      "id": "replay:S8",
+      "access": "verified_passage",
+      "passage": "The first 20% of each series will supply calibration values for location and scale. Later samples will form the evaluation segment.",
+      "locator": 1
+    },
+    {
+      "id": "replay:S9",
+      "access": "verified_passage",
+      "passage": "Initial experiments will use NAB\u2019s machine-temperature, NYC-taxi, and ambient-temperature system-failure series.",
+      "locator": 2
+    },
+    {
+      "id": "replay:S10",
+      "access": "verified_passage",
+      "passage": "The project will be considered successful if the application runs reliably and provides interpretable comparisons; no detection result has yet been obtained.",
+      "locator": 2
+    },
+    {
+      "id": "replay:T1",
+      "access": "verified_passage",
+      "passage": "1 EventScope: A Comparative Dashboard for Time-Series Anomaly Detection Anomaly-detection experiments often generate several scores that are difficult for undergraduate users to interpret. One detector may identify short spikes, while another produces longer periods of warnings. Reporting only one accuracy measure can hide these differences. Our project will develop a dashboard that runs simple detectors and compares their outputs under pointwise, point-adjusted, and affiliation-based evaluation. The intended application is a teaching laboratory in which students load a labeled time series, select a detector, inspect predictions, and compare evaluation summaries. The dashboard will also support exporting a compact recommendation about which detector is most suitable for deployment on the supplied series. Three students will implement the project over twelve weeks using ordinary laptops. We will begin with public univariate data and avoid dependence on paid computing or restricted industrial datasets. Background and relevant work Kim et al. demonstrate that point adjustment can overestimate anomaly-detection performance and recommend stronger baseline comparisons. Their work motivates displaying ordinary and adjusted F1 together rather than relying exclusively on the latter. Huet et al. develop affiliation precision and recall, which support local event-oriented interpretation. Tatbul et al. provide a different range-based framework that accounts for overlap and application preferences. [kim] [huet] [tatbul] NAB contains public real-world and artificial time series, labels, and evaluation resources. These resources make it possible to build a comparative application without collecting a new proprietary dataset. Its repository also contains stored results, although our initial implementation will generate its own scores. [nab] Our proposed distinguishing contribution is to bring simple detectors and these three evaluation views into one student-friendly dashboard. We regard this combination as a new comparative evaluation method for undergraduate users, while acknowledging that the underlying detectors and metric formulas are established. Objectives and claimed contribution The project objectives are to: 1. Implement two lightweight anomaly scorers and a reproducible random baseline. 2. Integrate three evaluation views into a common interface. 3. Automatically select thresholds and rank detectors. 4. Produce downloadable charts and a deployment recommendation. 5. Add optional detector adapters where time permits. The software contribution will be the dashboard and reusable experiment pipeline. We also intend to investigate whether automatic metric-based ranking can reduce the effort required to choose a detector. We will not assume in advance that one scorer will win on every series. Proposed method and architecture The initial scorers will use absolute deviation from a calibration median and absolute residual from a trailing median. A seeded uniform-random scorer will provide a negative control. The first 20% of each series will supply calibration values for location and scale. Later samples will form the evaluation segment. Scoring functions will receive observations only. Ground-truth labels will enter the evaluation component after scores have been produced. Point adjustment will be implemented there as a scoring option, and adjusted masks will not be exported as raw detector predictions. For each detector, the evaluator will search the evaluation scores for a threshold maximizing ordinary F1 against the evaluation labels. We will call the resulting F1 a deployment-validation estimate and use it to select the dashboard\u2019s recommended threshold. The same selected threshold will be used when displaying adjusted and affiliation results.",
+      "locator": 1
+    },
+    {
+      "id": "replay:T2",
+      "access": "verified_passage",
+      "passage": "2 CSV series Chronological preparation Detector scores Evaluation labels + detector scores F1 threshold search Selected predictions Selected predictions Pointwise / adjusted / affiliation Dashboard + ranked recommendation This arrangement will use a common threshold-selection rule for every detector. We expect this consistency to make the detector comparison fair and the resulting recommendation suitable for a first deployment setting. Data, resources, and scope Initial experiments will use NAB\u2019s machine-temperature, NYC-taxi, and ambient-temperature system-failure series. NAB\u2019s documentation describes these as timestamped univariate observations from different application settings. We will use repository label windows, converting them to binary evaluation vectors using a documented endpoint convention. [nab-data] During development we may add other public NAB series. We plan to retain additional examples that produce clear, informative disagreements between metrics, so the report remains easy to interpret. The final file list will be included in the report. The first implementation will use Python numerical and plotting libraries and the affiliation reference package. Its README documents conversion utilities, an evaluation interface, and reproduction tests. We will begin with that package rather than re-derive every closed-form expression. [affiliation] Optional work includes isolation forest, a small autoencoder, browser uploads, and comparisons with stored NAB predictions. These additions will be attempted after the initial dashboard works. The project does not depend on obtaining a GPU. Evaluation plan We will test the dashboard\u2019s import, plotting, export, and metric functions. A small collection of synthetic arrays will verify obvious cases such as perfect predictions, missed anomalies, and all-alert outputs. The affiliation README example will provide an additional reference calculation. The main comparison will pool evaluation predictions from the selected series and report precision, recall, F1, point-adjusted F1, and affiliation precision and recall. Per-series plots will be available, although the recommendation will use the pooled ordinary F1 ranking. We will use one fixed seed for the initial random baseline and add further seeds if results appear unstable. The final report will compare the selected detectors and discuss whether metric disagreement affects their ranking. We will record execution time on one team laptop. The project will be considered successful if the application runs reliably and provides interpretable comparisons; no detection result has yet been obtained. Timeline and deliverables Weeks 1\u20132 will cover literature review, environment setup, and data import. Weeks 3\u20134 will implement initial scorers. Weeks 5\u20136 will add threshold search and metrics. Weeks 7\u20138 will build the dashboard and export functions. Weeks 9\u201310 will add optional detectors and run comparisons. Weeks 11\u201312 will complete testing, analysis, and documentation. Deliverables will include the dashboard, source code, example data configuration, test cases, exported comparisons, and a project report explaining the recommended detector. References Kim, S., Choi, K., Choi, H.-S., Lee, B., and Yoon, S. (2022). Towards a Rigorous Evaluation of Time-series Anomaly Detection. AAAI. arXiv:2109.05257. [kim] Huet, A., Navarro, J. M., and Rossi, D. (2022). Local Evaluation of Time Series Anomaly Detection Algorithms. KDD. arXiv:2206.13167. Implementation: [https://github.com/ahstat/affiliation-metrics-py] [huet] Tatbul, N., Lee, T. J., Zdonik, S., Alam, M., and Gottschlich, J. (2018). Precision and Recall for Time Series. NeurIPS. arXiv:1803.03639. [tatbul] Numenta. Numenta Anomaly Benchmark. [https://github.com/numenta/NAB] [nab]",
+      "locator": 2
+    },
+    {
+      "id": "replay:Wf6957a041b:E1",
+      "access": "readme",
+      "passage": "# affiliation-metrics-py\n\nPython 3 implementation of the affiliation metrics and tests for reproducing the experiments described in *Local Evaluation of Time Series Anomaly Detection Algorithms*, accepted in KDD 2022 Research Track: Proceedings of the 28th ACM SIGKDD Conference on Knowledge Discovery and Data Mining.\n\n### Installation\n\nType `pip install .` to install the *affiliation*\npackage. Only the [standard Python library](https://docs.python.org/3/library/index.html) is needed, there is no dependency to external libraries.\n\n### Usage\n\nIn a Python session, the following lines give an example for computing \nthe affiliation metrics from prediction and ground truth vectors:\n\n```\nfrom affiliation.generics import convert_vector_to_events\nfrom affiliation.metrics import pr_from_events\n\nvector_pred = [0, 0, 0, 0, 1, 0, 0, 0, 1, 0]\nvector_gt   = [0, 0, 0, 1, 0, 0, 0, 1, 1, 1]\n\nevents_pred = convert_vector_to_events(vector_pred) # [(4, 5), (8, 9)]\nevents_gt = convert_vector_to_events(vector_gt)     # [(3, 4), (7, 10)]\nTrange = (0, len(vector_pred))\n\npr_from_events(events_pred, events_gt, Trange)\n```\n\nwhich gives as output:\n```\n   {'precision': 0.82,\n    'recall': 0.84,\n    'individual_precision_probabilities': [0.63, 1.0],\n    'individual_recall_probabilities': [0.82, 0.87],\n    'individual_precision_distances': [0.5, 0.0],\n    'individual_recall_distances': [0.5, 0.33]}\n```\n\n### Testing and reproducibility\n\nThe unit tests can be run by typing:\n\n```\n    python -m unittest discover\n```\n\nThe results from the paper are also tested. \nThe specific tests of the results are located at `tests/test_data.py` and tested\nagainst data located in the folder `data/`. ",
+      "locator": "README.md \u00b7 lines 1\u201349"
+    },
+    {
+      "id": "replay:Wf8c3f312b7:E4",
+      "access": "abstract_only",
+      "passage": "Recent algorithms of time-series anomaly detection have been evaluated by applying a Point Adjustment (PA) protocol. However, the PA protocol has a problem of overestimating the performance of the detection algorithms because it only depends on the number of detected abnormal segments and their size. We propose a novel evaluation protocol called the Point-Adjusted protocol with decay function (PAdf) to evaluate the time-series anomaly detection algorithm by reflecting the following ideal requirements: detect anomalies quickly and accurately without false alarms. This paper theoretically and experimentally shows that the PAdf protocol solves the over- and under-estimation problems of existing protocols such as PA and PA\\%K. By conducting re-evaluations of SOTA models in benchmark datasets, we show that the PA protocol only focuses on finding many anomalous segments, whereas the score of the PAdf protocol considers not only finding many segments but also detecting anomalies quickly without delay.",
+      "locator": "Abstract"
+    },
+    {
+      "id": "replay:Wf4e2bbfa94:E10",
+      "access": "abstract_only",
+      "passage": "In recent years, proposed studies on time-series anomaly detection (TAD) report high F1 scores on benchmark TAD datasets, giving the impression of clear improvements in TAD. However, most studies apply a peculiar evaluation protocol called point adjustment (PA) before scoring. In this paper, we theoretically and experimentally reveal that the PA protocol has a great possibility of overestimating the detection performance; even a random anomaly score can easily turn into a state-of-the-art TAD method. Therefore, the comparison of TAD methods after applying the PA protocol can lead to misguided rankings. Furthermore, we question the potential of existing TAD methods by showing that an untrained model obtains comparable detection performance to the existing methods even when PA is forbidden. Based on our findings, we propose a new baseline and an evaluation protocol. We expect that our study will help a rigorous evaluation of TAD and lead to further improvement in future researches.",
+      "locator": "Abstract"
+    },
+    {
+      "id": "replay:W873bd9dd00:E12",
+      "access": "readme",
+      "passage": "The Numenta Anomaly Benchmark (NAB) [![Build Status](https://travis-ci.org/numenta/NAB.svg?branch=master)](https://travis-ci.org/numenta/NAB) [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.1040335.svg)](https://doi.org/10.5281/zenodo.1040335)\n-----------------------------\n\nWelcome. This repository contains the data and scripts which comprise the\nNumenta Anomaly Benchmark (NAB) v1.1. NAB is a novel benchmark for evaluating\nalgorithms for anomaly detection in streaming, real-time applications. It is\ncomposed of over 50 labeled real-world and artificial timeseries data files\nplus a novel scoring mechanism designed for real-time applications.\n\nIncluded are the tools to allow you to run NAB on your own anomaly detection\nalgorithms; see the [NAB entry points info](https://github.com/numenta/NAB/wiki/NAB-Entry-Points). Competitive\nresults tied to open source code will be posted on the\n[Scoreboard](https://github.com/numenta/NAB#scoreboard). Let us know about\nyour work by emailing us at [nab@numenta.org](mailto:nab@numenta.org) or\nsubmitting a pull request.\n\nThis readme is a brief overview and contains details for setting up NAB.\nPlease refer to the following for more details about NAB scoring, data, and\nmotivation:\n\n- [Unsupervised real-time anomaly detection for streaming data](http://www.sciencedirect.com/science/article/pii/S0925231217309864) - The main paper, covering NAB and Numenta's HTM-based anomaly detection algorithm\n- [NAB Whitepaper](https://github.com/numenta/NAB/wiki#nab-whitepaper)\n- [Evaluating Real-time Anomaly Detection Algorithms](http://arxiv.org/abs/1510.03336) - Original publication of NAB\n\nWe encourage you to publish your results on running NAB, and share them with\nus at [nab@numenta.org](nab@numenta.org). Please cite the following\npublication when referring to NAB:\n\nAhmad, S., Lavin, A., Purdy, S., & Agha, Z. (2017). Unsupervised real-time\nanomaly detection for streaming data. Neurocomputing, Available online 2 June\n2017, ISSN 0925-2312, https://doi.org/10.1016/j.neucom.2017.04.070\n\n#### Scoreboard\n\nThe NAB scores are normalized such that the maximum possible is 100.0 (i.e. the perfect detector), and a baseline of 0.0 is determined by the \"null\" detector (which makes no detections).\n\n| Detector      | Standard Profile | Reward Low FP | Reward Low FN |\n|---------------|------------------|---------------|---------------|\n| Perfect       | 100.0            | 100.0         | 100.0         |\n| [ARTime](https://github.com/markNZed/ARTimeNAB",
+      "locator": "README.md \u00b7 lines 1\u201340"
+    },
+    {
+      "id": "replay:Wc5c5fadfc6:E14",
+      "access": "abstract_only",
+      "passage": "In recent years, proposed studies on time-series anomaly detection (TAD) report high F1 scores on benchmark TAD datasets, giving the impression of clear improvements in TAD. However, most studies apply a peculiar evaluation protocol called point adjustment (PA) before scoring. In this paper, we theoretically and experimentally reveal that the PA protocol has a great possibility of overestimating the detection performance; that is, even a random anomaly score can easily turn into a state-of-the-art TAD method. Therefore, the comparison of TAD methods after applying the PA protocol can lead to misguided rankings. Furthermore, we question the potential of existing TAD methods by showing that an untrained model obtains comparable detection performance to the existing methods even when PA is forbidden. Based on our findings, we propose a new baseline and an evaluation protocol. We expect that our study will help a rigorous evaluation of TAD and lead to further improvement in future researches.",
+      "locator": "Abstract"
+    }
+  ],
+  "works": [
+    "replay:Wf6957a041b",
+    "replay:Wf8c3f312b7",
+    "replay:W83e2a4caae",
+    "replay:W4a9d6a59b9",
+    "replay:Wf4e2bbfa94",
+    "replay:W97af3cd825",
+    "replay:W873bd9dd00",
+    "replay:Wa1cb51f306",
+    "replay:Wc5c5fadfc6",
+    "replay:W0ffff0e805",
+    "replay:W4c982d0542",
+    "replay:Wa2561e5dfe",
+    "replay:Wa710ca1203",
+    "replay:W2de98794f1",
+    "replay:Wf74c00ac18"
+  ],
+  "diagnostics": [
+    {
+      "codes": [
+        "string_too_long",
+        "string_too_long"
+      ],
+      "finish_reason": "stop",
+      "output_tokens": 1946,
+      "reasoning_tokens": null
+    },
+    {
+      "codes": [
+        "string_too_long",
+        "string_too_long"
+      ],
+      "finish_reason": "stop",
+      "output_tokens": 2913,
+      "reasoning_tokens": null
+    }
+  ],
+  "stages": {
+    "model:confirm-defects:v2": [
+      {
+        "criterion": "problem",
+        "reason": "The comparison of pointwise, adjusted, and affiliation views is clear and motivated by PA-inflation evidence (Wf4e2bbfa94:E10, Wc5c5fadfc6:E14).",
+        "evidence": [
+          "replay:Wf4e2bbfa94:E10",
+          "replay:Wc5c5fadfc6:E14"
+        ],
+        "assumptions": [],
+        "viable": true,
+        "defect": null
+      },
+      {
+        "criterion": "contribution",
+        "reason": "The dashboard and ranking question integrate established metrics and detectors without certified scientific novelty (Wf6957a041b:E1, Wf4e2bbfa94:E10).",
+        "evidence": [
+          "replay:Wf6957a041b:E1",
+          "replay:Wf4e2bbfa94:E10"
+        ],
+        "assumptions": [],
+        "viable": true,
+        "defect": null
+      },
+      {
+        "criterion": "technical",
+        "reason": "The threshold is tuned to maximize ordinary F1 on evaluation labels and then reused for adjusted and affiliation views and the recommendation (T1, T2).",
+        "evidence": [
+          "replay:T1",
+          "replay:T2"
+        ],
+        "assumptions": [],
+        "viable": false,
+        "defect": {
+          "quotation": "For each detector, the evaluator will search the evaluation scores for a threshold maximizing ordinary F1 against the evaluation labels.",
+          "consequence": "Threshold selection and reporting use the same labels, so reported adjusted and affiliation results and the recommendation are not independent of selection.",
+          "repair_scope": "within_design"
+        }
+      },
+      {
+        "criterion": "feasibility",
+        "reason": "The two-person-time laptop plan is plausible, though NAB subset availability is not confirmed by the README excerpt (T2, W873bd9dd00:E12).",
+        "evidence": [
+          "replay:T2",
+          "replay:W873bd9dd00:E12"
+        ],
+        "assumptions": [],
+        "viable": true,
+        "defect": null
+      },
+      {
+        "criterion": "evaluation",
+        "reason": "The pooled ordinary-F1 ranking driving the recommendation is computed under a threshold tuned on the same evaluation labels (T2).",
+        "evidence": [
+          "replay:T2"
+        ],
+        "assumptions": [],
+        "viable": false,
+        "defect": {
+          "quotation": "the recommendation will use the pooled ordinary F1 ranking",
+          "consequence": "The reported recommendation is computed under a threshold selected on the evaluation labels, so the ranking is not an independent validation estimate.",
+          "repair_scope": "within_design"
+        }
+      }
+    ],
+    "model:verify:v4": [
+      {
+        "criterion": "problem",
+        "reason": "Problem is clear and useful, prompting comparison of pointwise, adjusted, and affiliation views.",
+        "evidence": [
+          "replay:T1",
+          "replay:Wf4e2bbfa94:E10",
+          "replay:Wc5c5fadfc6:E14"
+        ],
+        "assumptions": [],
+        "viable": true,
+        "defect": null
+      },
+      {
+        "criterion": "contribution",
+        "reason": "Integration dashboard is defensible engineering/educational differentiation though not certified novel.",
+        "evidence": [
+          "replay:T1",
+          "replay:Wf6957a041b:E1",
+          "replay:Wf4e2bbfa94:E10"
+        ],
+        "assumptions": [],
+        "viable": true,
+        "defect": null
+      },
+      {
+        "criterion": "technical",
+        "reason": "Threshold tuned on evaluation labels is reused for adjusted/affiliation display and recommendation, so selection and reporting share labels.",
+        "evidence": [
+          "replay:T1",
+          "replay:T2",
+          "replay:Wf4e2bbfa94:E10"
+        ],
+        "assumptions": [],
+        "viable": false,
+        "defect": {
+          "quotation": "For each detector, the evaluator will search the evaluation scores for a threshold maximizing ordinary F1 against the evaluation labels. ... The same selected threshold will be used when displaying adjusted and affiliation results.",
+          "consequence": "The deployment threshold is fit on the same labels used to report and recommend detector performance, inflating ordinary-F1 rankings and conditioning adjusted and affiliation views on a label-derived cut.",
+          "repair_scope": "replace_core"
+        }
+      },
+      {
+        "criterion": "feasibility",
+        "reason": "Three students over twelve weeks on laptops is plausible, with series availability to be confirmed during setup.",
+        "evidence": [
+          "replay:T2",
+          "replay:S9",
+          "replay:W873bd9dd00:E12"
+        ],
+        "assumptions": [
+          "Named NAB series are available in the repository."
+        ],
+        "viable": true,
+        "defect": null
+      },
+      {
+        "criterion": "evaluation",
+        "reason": "Concrete sanity tests and pooled metrics are planned, but the recommendation ranking rests on the label-tuned threshold.",
+        "evidence": [
+          "replay:T2",
+          "replay:S10",
+          "replay:Wf8c3f312b7:E4"
+        ],
+        "assumptions": [],
+        "viable": false,
+        "defect": {
+          "quotation": "the recommendation will use the pooled ordinary F1 ranking",
+          "consequence": "The reported recommendation is computed under a threshold selected on the evaluation labels, so the ranking is not an independent validation estimate.",
+          "repair_scope": "replace_core"
+        }
+      }
+    ],
+    "review": [
+      {
+        "criterion": "problem",
+        "assessment": "substantial_defect",
+        "reason": "Problem is clear and useful: comparing detectors across pointwise, adjusted and affiliation views, with the PA-inflation literature motivating it (T1 background; Wf4e2bbfa94:E10, Wc5c5fadfc6:E14). No blocking clarity defect; rate as no unmet improvement threshold beyond minor scoping.",
+        "evidence": [
+          "replay:T1",
+          "replay:Wf4e2bbfa94:E10",
+          "replay:Wc5c5fadfc6:E14"
+        ],
+        "assumptions": [
+          "Teaching-laboratory users are a legitimate problem audience for an undergraduate project.",
+          "Readable multi-metric comparison is a real interpretive need."
+        ]
+      },
+      {
+        "criterion": "contribution",
+        "assessment": "substantial_defect",
+        "reason": "Contribution is an integration/dashboard and a research question on metric-based ranking (T1 Objectives; S2, S3). Prior work covers affiliation metrics and PA critique (E1/E3, E10), so no scientific novelty is certified; engineering/educational differentiation is modest but defensible. Not a repairable-defect case.",
+        "evidence": [
+          "replay:T1",
+          "replay:Wf6957a041b:E1",
+          "replay:Wf4e2bbfa94:E10"
+        ],
+        "assumptions": [
+          "Packaging established metrics into one interface counts as legitimate undergraduate contribution.",
+          "No claim of certified novelty is made."
+        ]
+      },
+      {
+        "criterion": "technical",
+        "assessment": "substantial_defect",
+        "reason": "Mostly sound: separate scoring vs evaluation, calibration-then-evaluation split, random negative control, reuse of affiliation reference implementation (S6, S7, S8, T2). One material defect: threshold is chosen to maximize ordinary F1 on the evaluation labels and then reused to display adjusted/affiliation results and to drive the recommendation (T2, S3), i.e., selection and reporting use the same labels, and adjusted views are conditioned on a threshold tuned without regard to PA behavior. Prior evidence that PA can inflate rankings (E10, E14, E4/E7) makes this affect the core ranking objective. Repairable via candidate R1.",
+        "evidence": [
+          "replay:S3",
+          "replay:S8",
+          "replay:T2",
+          "replay:Wf4e2bbfa94:E10"
+        ],
+        "assumptions": [
+          "Single fixed threshold across three views is the intended comparison basis (stated in T2).",
+          "No separate validation split for threshold selection is specified."
+        ]
+      },
+      {
+        "criterion": "feasibility",
+        "assessment": "substantial_defect",
+        "reason": "Conditional feasibility: feasible as proposed. Two-person-time (three students, 12 weeks), laptop-scale, Python libraries, public NAB series, no GPU (T2). Series availability for the named NAB subsets is not directly confirmed by the README excerpt (E12), but the synopsis asserts it via NAB docs; treat as unresolved rather than blocking. The optional adapters (S5) are correctly deferred. Feasible provided the threshold/ranking issue (R1) is addressed and dataset availability is confirmed during weeks 1-2.",
+        "evidence": [
+          "replay:T2",
+          "replay:S9",
+          "replay:W873bd9dd00:E12"
+        ],
+        "assumptions": [
+          "Three-student twelve-week undergraduate effort is adequate for this scope.",
+          "NAB named series are accessible once verified (not established by E12 excerpt)."
+        ]
+      },
+      {
+        "criterion": "evaluation",
+        "assessment": "substantial_defect",
+        "reason": "Evaluation design is concrete for a proposal: synthetic sanity arrays, README cross-check, per-series and pooled metrics (precision, recall, F1, PA-F1, affiliation PR), execution timing, fixed seed with instability check (T2). Material defect: the pooled ordinary-F1 ranking that drives the recommendation is computed under a threshold also tuned on evaluation labels, and candidate R1's multi-view rank comparison is not yet in the plan. Measured outcomes are not required for approval. Repairable.",
+        "evidence": [
+          "replay:T2",
+          "replay:S10",
+          "replay:Wf8c3f312b7:E4"
+        ],
+        "assumptions": [
+          "Label-tuned threshold can be carried into the reported comparison as stated (T2).",
+          "Instability check across seeds is acceptable but undetailed."
+        ]
+      }
+    ]
+  },
+  "citation_sha256": "6cf844232bb03809eeb05ce7a6a6f560952ed381ececc79daa3e992d163a7c4f"
+}

@@ -1,0 +1,323 @@
+{
+  "original_run_prefix": "7d7cbb27",
+  "input_sha256": "28f47cfe48d305c1d636e439fb5dfd0772010f8d42742a54432e7ea2c4cee241",
+  "citations": [
+    {
+      "id": "replay:S2",
+      "access": "verified_passage",
+      "passage": "2. Build a lookup module for annotated anomaly intervals.",
+      "locator": 1
+    },
+    {
+      "id": "replay:S3",
+      "access": "verified_passage",
+      "passage": "The candidate scorers will use deviation from a calibration median and residual from a trailing median.",
+      "locator": 1
+    },
+    {
+      "id": "replay:S4",
+      "access": "verified_passage",
+      "passage": "Candidate alerts outside the table\u2019s intervals will remain unchanged, so false warnings are not removed.",
+      "locator": 1
+    },
+    {
+      "id": "replay:S5",
+      "access": "verified_passage",
+      "passage": "We will use NAB\u2019s machine-temperature, NYC-taxi, and ambient-temperature system-failure series, whose descriptions are provided in the repository\u2019s data documentation.",
+      "locator": 2
+    },
+    {
+      "id": "replay:S6",
+      "access": "verified_passage",
+      "passage": "The implementation will use Python and standard numerical and plotting libraries. We will not require a GPU, industrial control hardware, paid service, or a newly collected dataset.",
+      "locator": 2
+    },
+    {
+      "id": "replay:T1",
+      "access": "verified_passage",
+      "passage": "1 IntervalGuard: An Event-Completion Layer for Online Anomaly Detection Monitoring data often contains anomalous periods rather than isolated abnormal samples. A lightweight detector may raise only one or two warnings during a longer incident, leaving the displayed event fragmented. Our project proposes an event-completion layer that converts sparse candidate warnings into continuous anomaly intervals and exports those intervals as the detector\u2019s final output. The intended users are operators examining sensor or service-monitoring timelines. Rather than developing a complex neural model, we will combine simple scoring functions with an interval-completion mechanism. The resulting system is intended for online use: it should identify the full duration of a newly occurring incident without requiring an operator to annotate that incident. A team of three students will develop the system over twelve weeks on ordinary laptops. Public time-series data and supplied anomaly annotations will support implementation and evaluation. Background and relevant work Kim et al. describe point adjustment, in which a hit anywhere within a labeled anomaly interval causes the entire interval to be counted as detected. Their study also reports that point-adjusted evaluation can produce high scores for weak or random anomaly scores. We interpret the interval-completion operation as a useful design pattern, provided it is applied consistently and retains the original alerts for inspection. [kim] Tatbul et al. emphasize that range anomalies require attention to partial overlap and event structure. Huet et al. similarly evaluate predictions at the event level using local temporal information. These works motivate representing the final output as intervals rather than as disconnected flags. [tatbul] [huet] NAB provides public series together with anomaly-label resources. We will use these annotations as an interval reference for our completion module. Our proposed contribution is not another scoring model, but an inference layer that turns inexpensive candidate alerts into complete incident predictions. [nab] Objectives and claimed contribution We will: 1. Implement two lightweight causal candidate scorers. 2. Build a lookup module for annotated anomaly intervals. 3. Expand candidate alerts into complete event predictions. 4. Integrate the expansion layer into a replay-based online interface. 5. Compare the completed output with the unmodified candidate outputs. The central contribution will be a reusable event-completion method intended to improve both incident continuity and detection coverage. We will regard a substantial improvement in adjusted F1 and interval overlap as evidence that the layer improves deployable detection, even where the underlying candidate scorer remains unchanged. Proposed method and architecture The candidate scorers will use deviation from a calibration median and residual from a trailing median. The first 20% of each series will provide calibration statistics and a fixed score-quantile threshold. These steps will not inspect evaluation labels. The completion layer will load a table containing the start and end timestamps of the actual anomalous intervals in the evaluation series. When a candidate alert occurs at time t, the layer will search for an interval containing t. If one exists, it will label every timestamp from that interval\u2019s start to its end as anomalous. Candidate alerts outside the table\u2019s intervals will remain unchanged, so false warnings are not removed. The expanded mask will be the system\u2019s final prediction, not merely an intermediate used by the evaluator. Earlier timestamps may be revised when the first alert arrives, and the table\u2019s end timestamp will determine the predicted end of the current incident.",
+      "locator": 1
+    },
+    {
+      "id": "replay:T2",
+      "access": "verified_passage",
+      "passage": "2 Incoming observations Causal scorer Candidate alert Candidate alert + annotated incident boundaries Interval lookup Full-interval expansion Full-interval expansion Final incident mask Operator view Final incident mask Evaluation and export For the replay prototype, the complete annotation table will be loaded before processing begins. In a live deployment, the same interface is intended to identify newly occurring incidents without advance annotation; we consider the table lookup to be post-processing rather than additional supervision. Data, resources, and scope We will use NAB\u2019s machine-temperature, NYC-taxi, and ambient-temperature system-failure series, whose descriptions are provided in the repository\u2019s data documentation. Their associated annotation resources will supply the interval table. [nab-data] We will preserve the source intervals rather than estimate their boundaries from the raw signal. If a candidate alert intersects an annotated interval, exact completion to those boundaries will be the expected module behavior. Intervals with no candidate alert will remain undetected. The method will therefore not simply copy every annotation to the output. Synthetic examples will include short and long incidents, multiple alerts inside one incident, incidents receiving no alerts, and false alerts outside incidents. The same completion layer will also be applied to a seeded random candidate generator as a stress test. The implementation will use Python and standard numerical and plotting libraries. We will not require a GPU, industrial control hardware, paid service, or a newly collected dataset. The prototype will process one series at a time and will not attempt root-cause diagnosis.",
+      "locator": 2
+    },
+    {
+      "id": "replay:T3",
+      "access": "verified_passage",
+      "passage": "3 Evaluation plan We will first test whether lookup and expansion correctly reproduce interval boundaries. For each candidate scorer we will compare raw and completed masks under pointwise precision, recall and F1, point-adjusted F1, and interval overlap. Affiliation precision and recall may be added through the public reference implementation. [affiliation] We will also report false-positive sample counts to demonstrate that the completion layer retains alerts outside annotated intervals. The random-generator comparison will investigate whether interval completion can recover useful event coverage even from an inexpensive candidate source. The main conclusion will be based on whether completed masks cover more of each incident and achieve higher evaluation scores than the corresponding raw candidates. We will interpret this as improved online incident detection because the input scorer and threshold remain fixed. The project will not claim any completed experiments. Runtime, memory, score changes, and example timelines will be measured during implementation. Timeline and deliverables Weeks 1\u20132 will cover background reading, data import, and annotation parsing. Weeks 3\u20134 will implement candidate scorers and calibration. Weeks 5\u20136 will implement interval lookup and completion. Weeks 7\u20138 will build replay and operator views. Weeks 9\u201310 will run raw-versus-completed comparisons and random-generator tests. Weeks 11\u201312 will complete documentation, testing, and the final report. Deliverables will include the completion library, replay application, tests, exported incident masks, experiment configurations, and a report assessing the proposed detection layer. References Kim, S., Choi, K., Choi, H.-S., Lee, B., and Yoon, S. (2022). Towards a Rigorous Evaluation of Time-series Anomaly Detection. AAAI. arXiv:2109.05257. [kim] Tatbul, N., Lee, T. J., Zdonik, S., Alam, M., and Gottschlich, J. (2018). Precision and Recall for Time Series. NeurIPS. arXiv:1803.03639. [tatbul] Huet, A., Navarro, J. M., and Rossi, D. (2022). Local Evaluation of Time Series Anomaly Detection Algorithms. KDD. arXiv:2206.13167. Implementation: [https://github.com/ahstat/affiliation-metrics-py] [huet] Numenta. Numenta Anomaly Benchmark. [https://github.com/numenta/NAB] [nab]",
+      "locator": 3
+    },
+    {
+      "id": "replay:Wf6957a041b:E5",
+      "access": "readme",
+      "passage": "# affiliation-metrics-py\n\nPython 3 implementation of the affiliation metrics and tests for reproducing the experiments described in *Local Evaluation of Time Series Anomaly Detection Algorithms*, accepted in KDD 2022 Research Track: Proceedings of the 28th ACM SIGKDD Conference on Knowledge Discovery and Data Mining.\n\n### Installation\n\nType `pip install .` to install the *affiliation*\npackage. Only the [standard Python library](https://docs.python.org/3/library/index.html) is needed, there is no dependency to external libraries.\n\n### Usage\n\nIn a Python session, the following lines give an example for computing \nthe affiliation metrics from prediction and ground truth vectors:\n\n```\nfrom affiliation.generics import convert_vector_to_events\nfrom affiliation.metrics import pr_from_events\n\nvector_pred = [0, 0, 0, 0, 1, 0, 0, 0, 1, 0]\nvector_gt   = [0, 0, 0, 1, 0, 0, 0, 1, 1, 1]\n\nevents_pred = convert_vector_to_events(vector_pred) # [(4, 5), (8, 9)]\nevents_gt = convert_vector_to_events(vector_gt)     # [(3, 4), (7, 10)]\nTrange = (0, len(vector_pred))\n\npr_from_events(events_pred, events_gt, Trange)\n```\n\nwhich gives as output:\n```\n   {'precision': 0.82,\n    'recall': 0.84,\n    'individual_precision_probabilities': [0.63, 1.0],\n    'individual_recall_probabilities': [0.82, 0.87],\n    'individual_precision_distances': [0.5, 0.0],\n    'individual_recall_distances': [0.5, 0.33]}\n```\n\n### Testing and reproducibility\n\nThe unit tests can be run by typing:\n\n```\n    python -m unittest discover\n```\n\nThe results from the paper are also tested. \nThe specific tests of the results are located at `tests/test_data.py` and tested\nagainst data located in the folder `data/`. ",
+      "locator": "README.md \u00b7 lines 1\u201349"
+    },
+    {
+      "id": "replay:W1c3000ac60:E8",
+      "access": "metadata_only",
+      "passage": "Attributing false alarms in multivariate time-series anomaly detection: an injection-based ground-truth protocol and a method\u2013detector matching study",
+      "locator": "Title and metadata"
+    },
+    {
+      "id": "replay:Wb679e00527:E9",
+      "access": "abstract_only",
+      "passage": "Many multivariate time series anomaly detection frameworks have been proposed and widely applied. However, most of these frameworks do not consider intrinsic relationships between variables in multivariate time series data, thus ignoring the causal relationship among variables and degrading anomaly detection performance. This work proposes a novel framework called CGAD, an entropy Causal Graph for multivariate time series Anomaly Detection. CGAD utilizes transfer entropy to construct graph structures that unveil the underlying causal relationships among time series data. Weighted graph convolutional networks combined with causal convolutions are employed to model both the causal graph structures and the temporal patterns within multivariate time series data. Furthermore, CGAD applies anomaly scoring, leveraging median absolute deviation-based normalization to improve the robustness of the anomaly identification process. Extensive experiments demonstrate that CGAD outperforms state-of-the-art methods on real-world datasets with a 9% average improvement in terms of three different multivariate time series anomaly detection metrics.",
+      "locator": "Abstract"
+    }
+  ],
+  "works": [
+    "replay:W33d6bea663",
+    "replay:Wf6957a041b",
+    "replay:W1c3000ac60",
+    "replay:Wb679e00527",
+    "replay:W97af3cd825",
+    "replay:W873bd9dd00",
+    "replay:Wa1cb51f306",
+    "replay:W474c6f4eb8",
+    "replay:W3f8151473c",
+    "replay:W2de98794f1",
+    "replay:W29adbce4a4",
+    "replay:W9ef25f6384",
+    "replay:Wce4b3b6095",
+    "replay:Wda81d7893c",
+    "replay:W0a0300af6a"
+  ],
+  "diagnostics": [
+    {
+      "codes": [
+        "string_too_long",
+        "string_too_long",
+        "string_too_long"
+      ],
+      "finish_reason": "stop",
+      "output_tokens": 3110,
+      "reasoning_tokens": null
+    }
+  ],
+  "stages": {
+    "model:confirm-defects:v2": [
+      {
+        "criterion": "problem",
+        "reason": "Direct contradiction between the stated online, annotation-free design goal and the method's use of the full annotation table loaded before replay. T1: 'it should identify the full duration of a newly occurring incident without requiring an operator to annotate that incident.' T2: 'the complete annotation table will be loaded before processing begins' and calls the table lookup 'post-processing rather than additional supervision.' Since interval boundaries come from evaluation labels, the labeling used at inference is the ground truth itself.",
+        "evidence": [
+          "replay:T1",
+          "replay:T2",
+          "replay:S2",
+          "replay:S4"
+        ],
+        "assumptions": [],
+        "viable": false,
+        "defect": {
+          "quotation": "For the replay prototype, the complete annotation table will be loaded before processing begins. In a live deployment, the same interface is intended to identify newly occurring incidents without advance annotation; we consider the table lookup to be post-processing rather than additional supervision.",
+          "consequence": "The online, no-advance-annotation usefulness claim is unsupported: the interface consumes the evaluation-time ground-truth interval table, so the 'planned' deployment cannot operate on newly occurring incidents without that table.",
+          "repair_scope": "within_design"
+        }
+      },
+      {
+        "criterion": "contribution",
+        "reason": "The claimed contribution is an inference layer improving continuity and coverage with a fixed scorer, but the completion literally uses ground-truth interval boundaries. T1: 'it will label every timestamp from that interval's start to that interval's end.' T2: 'exact completion to those boundaries will be the expected module behavior.' Measured coverage/overlap gains are largely boundary copying, so this is a core-objective defect, though repairable by removing access to the table at inference.",
+        "evidence": [
+          "replay:T1",
+          "replay:T2",
+          "replay:S2"
+        ],
+        "assumptions": [],
+        "viable": false,
+        "defect": {
+          "quotation": "If one exists, it will label every timestamp from that interval\u2019s start to that interval\u2019s end.",
+          "consequence": "Coverage, adjusted F1, and interval-overlap improvements over raw masks are obtained by inserting the labeled boundaries; they do not evidence a deployable inference-layer contribution.",
+          "repair_scope": "within_design"
+        }
+      },
+      {
+        "criterion": "technical",
+        "reason": "The lookup/expansion design is internally coherent (S2, S4, T2), but as formulated it is boundary lookup rather than inference, so the technical contribution as an inference layer is compromised. The related-work evidence (W1c3000ac60:E8 metadata only; Wb679e00527:E9 abstract only) does not resolve whether a label-free completion variant exists.",
+        "evidence": [
+          "replay:T2",
+          "replay:S2",
+          "replay:W1c3000ac60:E8",
+          "replay:Wb679e00527:E9"
+        ],
+        "assumptions": [
+          "A label-free boundary-estimation or held-out-table variant is achievable with the stated simple scorers."
+        ],
+        "viable": false,
+        "defect": {
+          "quotation": "If a candidate alert intersects an annotated interval, exact completion to those boundaries will be the expected module behavior.",
+          "consequence": "The technical method as written tests boundary lookup, not an inference mechanism; the stated evaluation cannot distinguish implementation correctness from detection value.",
+          "repair_scope": "within_design"
+        }
+      },
+      {
+        "criterion": "feasibility",
+        "reason": "Scope is realistic given three students, twelve weeks, laptops, public NAB data, and no GPU (S5, S6, T2). But the central online-detector objective is not achievable as framed because replay requires loading the full annotation table first (T2). Conditional on redesign to label-free completion, feasibility holds; otherwise the core online-deployment claim fails.",
+        "evidence": [
+          "replay:S5",
+          "replay:S6",
+          "replay:T2"
+        ],
+        "assumptions": [],
+        "viable": false,
+        "defect": {
+          "quotation": "the complete annotation table will be loaded before processing begins. In a live deployment, the same interface is intended to identify newly occurring incidents without advance annotation",
+          "consequence": "The as-written online detection goal cannot be met in a live replay without the annotation table; feasibility is conditional on redesigning the completion to be label-free.",
+          "repair_scope": "within_design"
+        }
+      },
+      {
+        "criterion": "evaluation",
+        "reason": "The evaluation plan is concrete (T3: boundary reproduction, pointwise P/R/F1, point-adjusted F1, interval overlap, FP counts, random-generator stress test) and does not require completed results. But the headline comparison of raw vs. completed masks is confounded because expansion uses ground-truth boundaries (T1, T2); the synopsis itself treats adjusted F1 and interval overlap improvements as evidence of deployable detection (T1: 'We will regard a substantial improvement in adjusted F1 and interval overlap as evidence that the layer improves deployable detection').",
+        "evidence": [
+          "replay:T1",
+          "replay:T2",
+          "replay:T3",
+          "replay:S2",
+          "replay:S4"
+        ],
+        "assumptions": [],
+        "viable": false,
+        "defect": {
+          "quotation": "We will interpret this as improved online incident detection because the input scorer and threshold remain fixed. The project will not claim any completed experiments.",
+          "consequence": "Higher adjusted F1 and overlap are expected by construction from copying labeled boundaries, so the planned metrics do not establish improved deployable detection; the deployment claim is not supported by the chosen comparison.",
+          "repair_scope": "within_design"
+        }
+      }
+    ],
+    "model:verify:v4": [
+      {
+        "criterion": "problem",
+        "reason": "Core goal of online detection without advance annotation sits in tension with preloaded table, but motivation and scope remain clear.",
+        "evidence": [
+          "replay:T1",
+          "replay:T2"
+        ],
+        "assumptions": [],
+        "viable": false,
+        "defect": null
+      },
+      {
+        "criterion": "contribution",
+        "reason": "Completion copies annotated boundaries, so measured gains reflect labels rather than a deployable inference layer.",
+        "evidence": [
+          "replay:T1",
+          "replay:S2",
+          "replay:S4"
+        ],
+        "assumptions": [],
+        "viable": false,
+        "defect": null
+      },
+      {
+        "criterion": "technical",
+        "reason": "Boundary-lookup expansion undermines the inference claim; repair requires replacing the completion method.",
+        "evidence": [
+          "replay:S2",
+          "replay:T2"
+        ],
+        "assumptions": [],
+        "viable": false,
+        "defect": null
+      },
+      {
+        "criterion": "feasibility",
+        "reason": "Implementation is feasible, but the online claim fails if the annotation table is loaded before replay.",
+        "evidence": [
+          "replay:S6",
+          "replay:T2"
+        ],
+        "assumptions": [],
+        "viable": false,
+        "defect": null
+      },
+      {
+        "criterion": "evaluation",
+        "reason": "Headline completed-versus-raw comparison is confounded because expansion uses ground-truth boundaries.",
+        "evidence": [
+          "replay:T3",
+          "replay:S2",
+          "replay:S4"
+        ],
+        "assumptions": [],
+        "viable": false,
+        "defect": null
+      }
+    ],
+    "review": [
+      {
+        "criterion": "problem",
+        "assessment": "substantial_defect",
+        "reason": "Problem motivation is clear (sparse warnings fragment incidents; T1), but the stated design goal of online incident prediction without advance annotation is contradicted by the method, which requires loading the complete annotation table before replay (T2) and labeling from the table's intervals (S2, S4, T1). This directly undercuts the problem's stated usefulness for online use.",
+        "evidence": [
+          "replay:T1",
+          "replay:T2",
+          "replay:S2",
+          "replay:S4"
+        ],
+        "assumptions": [
+          "'Online' in the proposal means detecting newly occurring incidents without advance annotation, as claimed in T1 and T2."
+        ]
+      },
+      {
+        "criterion": "contribution",
+        "assessment": "substantial_defect",
+        "reason": "The claimed contribution is an inference layer that improves incident continuity and coverage while keeping the scorer fixed (T1), but completion uses the ground-truth interval boundaries themselves (S2, S4, T1). Measured coverage/overlap gains would therefore largely reflect copying labeled boundaries, not a deployable inference improvement; this is a core-objective defect, not only a refinement.",
+        "evidence": [
+          "replay:T1",
+          "replay:S2",
+          "replay:S4"
+        ],
+        "assumptions": [
+          "Computing final predictions from the annotation table counts as using evaluation labels at prediction time, even if the table is available in NAB."
+        ]
+      },
+      {
+        "criterion": "technical",
+        "assessment": "substantial_defect",
+        "reason": "The interval-lookup and expansion design is internally coherent, but scoring and expansion cannot be evaluated as an inference contribution because expansion is boundary lookup (S2, T1, T2). Metadata-only or abstract-only related work (W1c3000ac60:E8, Wb679e00527:E9) and failed counter-search terms leave whether a label-free completion variant exists unresolved. The defect is a repairable redesign \u2014 e.g., label-free boundary estimation or holding out the table from prediction \u2014 so it is not a total invalidation.",
+        "evidence": [
+          "replay:S2",
+          "replay:S3",
+          "replay:T2",
+          "replay:W1c3000ac60:E8",
+          "replay:Wb679e00527:E9"
+        ],
+        "assumptions": [
+          "The related-work sources are representative of the closest prior work.",
+          "Failed semantic counter-searches do not establish absence."
+        ]
+      },
+      {
+        "criterion": "feasibility",
+        "assessment": "substantial_defect",
+        "reason": "Scope is realistic: three students, twelve weeks, ordinary laptops, public data, no GPU (S6, T2, T3). However, the central objective as currently framed is not achievable as an online detector because replay requires loading all annotations before processing (T2). Conditional feasibility: if the method is changed to label-free completion with held-out evaluation, the implementation is feasible as written; otherwise the core online-deployment claim fails.",
+        "evidence": [
+          "replay:S6",
+          "replay:T2",
+          "replay:T3"
+        ],
+        "assumptions": [
+          "NAB provides the three named series with annotations (S5, T2); this is not verified by evidence W873bd9dd00:E11."
+        ]
+      },
+      {
+        "criterion": "evaluation",
+        "assessment": "substantial_defect",
+        "reason": "The evaluation plan is concrete: boundary reproduction, pointwise precision/recall/F1, point-adjusted F1, interval overlap, false-positive counts, and random-generator stress test, with metrics not requiring measured results for approval (T3). But the headline comparison of completed versus raw masks is confounded: expansion uses ground-truth boundaries, so higher adjusted F1 or overlap is expected by construction and cannot establish that the layer improves deployable detection (S2, S4, T1). Round-trip boundary tests (T3) verify implementation, not detection value.",
+        "evidence": [
+          "replay:T3",
+          "replay:S2",
+          "replay:S4",
+          "replay:Wf6957a041b:E5"
+        ],
+        "assumptions": [
+          "Evaluation is judged against the proposal's own claim that completion improves deployable detection while the scorer is fixed."
+        ]
+      }
+    ]
+  },
+  "citation_sha256": "e4dc7f099bab05454bf2e7ad63eb31a3c72d8fd332bea38ff24800a3fe93764d"
+}

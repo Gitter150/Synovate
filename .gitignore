@@ -1,0 +1,21 @@
+# Local credentials
+.env
+.env.*
+!.env.example
+credentials*.json
+token*.json
+
+# Student material, provider responses, checkpoints and generated reports
+data/
+/reports/
+/synopsis-*-????????.pdf
+/benchmarks/evaluator/
+/perplexity_response_*.md
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/

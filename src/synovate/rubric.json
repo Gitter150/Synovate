@@ -1,0 +1,15 @@
+{
+  "version": "1",
+  "criteria": {
+    "problem": "Problem clarity and usefulness",
+    "contribution": "Contribution relative to prior work",
+    "technical": "Technical soundness",
+    "feasibility": "Feasibility",
+    "evaluation": "Evaluation design"
+  },
+  "definitions": {
+    "acceptable": "A defensible contribution, coherent approach, feasible scope and credible evaluation.",
+    "needs_revision": "A viable direction with a documented, repairable defect that materially affects a core objective, validity or feasibility. Unresolved evidence alone is insufficient.",
+    "unacceptable": "Substantial evidenced defects that require a major redesign of the submitted proposal."
+  }
+}
