@@ -15,6 +15,8 @@ class RouterStream:
         self.refused = False
         self.error = None
         self.done = False
+        self.model = ""
+        self.provider = ""
 
     def feed(self, chunk):
         self.buffer.extend(chunk)
@@ -40,6 +42,9 @@ class RouterStream:
         if not isinstance(event, dict):
             raise self.interrupted("The response stream sent an invalid event.")
         identifier = event.get("id")
+        for field in ("model", "provider"):
+            if isinstance(event.get(field), str):
+                setattr(self, field, event[field])
         if isinstance(identifier, str) and re.fullmatch(r"gen-[A-Za-z0-9_-]{1,120}", identifier):
             self.generation_id = identifier
         if isinstance(event.get("usage"), dict):
@@ -82,6 +87,8 @@ class RouterStream:
             raise self.interrupted("OpenRouter closed the response before generation finished.")
         return {
             "id": self.generation_id,
+            "model": self.model,
+            "provider": self.provider,
             "usage": self.usage,
             "choices": [
                 {

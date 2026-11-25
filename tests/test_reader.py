@@ -7,8 +7,9 @@ from reportlab.pdfgen.canvas import Canvas
 
 from synovate.config import Settings
 from synovate.intake import prepare, proposal_evidence, validate
-from synovate.reader import page_batches, read_paper, render_page
+from synovate.reader import page_batches, read_paper, render_page, source_passage, work_evidence
 from synovate.storage import Store, atomic, digest
+from synovate.workflow import Evaluation
 
 
 @pytest.fixture
@@ -47,8 +48,8 @@ def test_window_reader_renders_vector_pages_recovers_and_preserves_unread(
     class Model:
         def direct(self, evaluation, operation, schema, task, medium, payload):
             assert medium == "pdf"
-            assert len(PdfReader(io.BytesIO(payload)).pages) == 2
-            number = 1 if operation.endswith(":0") else 5
+            assert len(PdfReader(io.BytesIO(payload)).pages) == 4
+            number = 1
             return {
                 "observations": [
                     {
@@ -85,7 +86,8 @@ def test_window_reader_renders_vector_pages_recovers_and_preserves_unread(
         "oriented",
         "oriented",
     ]
-    assert [item["page"] for item in result["observations"]] == [1, 5]
+    assert [item["page"] for item in result["observations"]] == [1, 1]
+    assert all(item["grounding"] == "unconfirmed" for item in result["observations"])
     assert all(item["image_sha256"] for item in result["observations"])
     assert read_paper(run, work, None, None, Store(store.settings)) == result
 
@@ -130,7 +132,6 @@ def test_docx_converter_unavailable_blocks_only_intake(tmp_path, monkeypatch):
 def test_anthology_pdf_fallback_and_supplement(tmp_path, vector_pdf, monkeypatch):
     import httpx
 
-    from synovate.reader import work_evidence
     from synovate.research import Research
     from synovate.transport import Transport
 
@@ -187,8 +188,8 @@ def test_anthology_pdf_fallback_and_supplement(tmp_path, vector_pdf, monkeypatch
         "oriented",
         "oriented",
         "oriented",
-        "unread",
-        "unread",
+        "oriented",
+        "oriented",
     ]
     evidence = work_evidence([{**work, "reading": manifest}])
     assert evidence[-1]["locator"].startswith("Supplement")
@@ -198,3 +199,68 @@ def test_anthology_pdf_fallback_and_supplement(tmp_path, vector_pdf, monkeypatch
         "https://aclanthology.org/2021.naacl-main.58/",
         f"https://aclanthology.org{attachment}",
     ]
+
+
+def test_reader_cache_reuses_only_compatible_questions_and_skips_unread_copy(tmp_path, monkeypatch):
+    store = Store(Settings(tmp_path, {}))
+    run = store.submit("alternates", "sample.txt", b"Public fixture", "txt", "")
+    assert store.claim() == run
+    first, second = "https://arxiv.org/pdf/2401.00001", "https://arxiv.org/pdf/2401.00001v2"
+    work = {"id": f"{run}:paper"}
+    calls = []
+
+    class Source:
+        def resolve_pdf(self, *_):
+            return [first, second]
+
+    def inspect(run, url, research, models, store, questions):
+        calls.append((url, tuple(questions)))
+        return {"url": url, "page_count": 1, "observations": [],
+                "pages": [{"status": "render_failed" if url == first else "oriented"}],
+                "unread_reason": "Page unavailable" if url == first else ""}
+
+    monkeypatch.setattr("synovate.reader.read_pdf", inspect)
+    result = read_paper(run, work, Source(), None, store, ["first question"])
+    assert result["url"] == second and result["alternative_failures"][0]["url"] == first
+    assert read_paper(run, work, None, None, store, ["first question"]) == result
+    read_paper(run, work, Source(), None, store, ["changed question"])
+    assert calls == [(first, ("first question",)), (second, ("first question",)),
+                     (first, ("changed question",)), (second, ("changed question",))]
+
+
+def test_source_citations_preserve_text_boundaries_and_document_access():
+    assert not source_passage("adjusted precision", "unadjusted precision was reported")
+    assert source_passage("adjusted precision", "the adjusted\nprecision was reported")
+    work = {"id": "repo", "kind": "repo", "text": "", "version": "commit", "files": [
+        {"path": "rust/Cargo.toml", "excerpt": "[package]", "locator": "lines 1–2", "url": "url", "sha": "blob"},
+        {"path": "src/main.rs", "excerpt": "fn main() {}", "locator": "lines 1–2", "url": "url", "sha": "source"},
+    ]}
+    assert [(row["access"], row["version"], row["blob_sha"]) for row in work_evidence([work])] == [
+        ("repository_document", "commit", "blob"), ("code_inspected", "commit", "source"),
+    ]
+
+
+def test_unavailable_first_readme_does_not_skip_repository_inspection(tmp_path, monkeypatch):
+    from synovate.research import normalize
+
+    store = Store(Settings(tmp_path, {}))
+    run = store.submit("repo", "sample.txt", b"Public fixture", "txt", "")
+    assert store.claim() == run
+    job = Evaluation(store, run, None)
+    works = normalize("github", {"items": [{"full_name": f"public/{name}"} for name in ("one", "two", "three")]})
+    job.save("proposal", {"evidence": []})
+    job.save("discovery:0", [{"id": "results", "source": "github", "terms": "fixture", "works": works}])
+    inspected = []
+
+    def readme(_, work):
+        return work if work["title"].endswith("/one") else {**work, "readme": "available"}
+
+    def inspect(_, work, terms):
+        inspected.append(work["title"])
+        return work
+
+    monkeypatch.setattr(job.research, "readme", readme)
+    monkeypatch.setattr(job.research, "inspect_repository", inspect)
+    job.acquire({"round": 0})
+    assert inspected == ["public/two", "public/three"]
+    assert job.get("works:0")["found"] == 3

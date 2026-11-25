@@ -1,8 +1,6 @@
 import base64
 import re
 import time
-from collections import defaultdict
-from decimal import Decimal
 from html.parser import HTMLParser
 from urllib.parse import quote, urljoin, urlsplit
 
@@ -11,6 +9,7 @@ from defusedxml.ElementTree import fromstring
 
 from .config import Blocked
 from .gateway import Gateway, ProviderError
+from .reader import REPOSITORY_MANIFESTS
 from .storage import digest
 
 SEMANTIC_FILTERS = frozenset(
@@ -28,6 +27,18 @@ DOI = re.compile(r"10\.\d{4,9}/[^\s]+", re.I)
 ARXIV = re.compile(r"(\d{4}\.\d{4,5})(?:v\d+)?")
 REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 REPO_LINK = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)", re.I)
+
+
+def public_citation_queries(text):
+    arxiv = list(dict.fromkeys(re.findall(
+        r"(?:https://(?:www\.)?arxiv\.org/(?:abs|html|pdf)/|\barxiv:\s*)"
+        r"(\d{4}\.\d{4,5})(?:v\d+)?", text, re.I
+    )))[:3]
+    dois = re.findall(r"https://doi\.org/(10\.\d{4,9}/[A-Za-z0-9._/-]+)", text, re.I)
+    queries = [{"source": "arxiv-id", "terms": ",".join(arxiv)}] if arxiv else []
+    if dois:
+        queries.append({"source": "crossref-id", "terms": dois[0].rstrip(".")})
+    return queries
 OPENALEX_PDF = re.compile(r"https://content\.openalex\.org/works/W\d+\.pdf")
 ACL_ID = r"(?:[A-Z]\d{2}-\d{3,5}|\d{4}\.[a-z0-9-]+\.\d+)"
 ACL_PDF = re.compile(rf"https://aclanthology\.org/{ACL_ID}(?:v\d+)?\.pdf")
@@ -68,6 +79,8 @@ def public_paper_pdf(url):
         match = re.fullmatch(rf"/10\.18653/v1/({ACL_ID})", path)
         if match:
             return f"https://aclanthology.org/{match[1]}.pdf"
+    if path.lower().endswith(".pdf"):
+        return url
     return ""
 
 
@@ -215,7 +228,7 @@ def normalize(source, payload):
     elif source == "github":
         for row in payload.get("items", []):
             name = row.get("full_name") or ""
-            if REPO.fullmatch(name):
+            if REPO.fullmatch(name) and not row.get("private") and row.get("visibility", "public") == "public":
                 works.append(
                     dict(
                         title=name,
@@ -240,34 +253,12 @@ class Research:
         self.settings = store.settings
         self.transport = transport
         self.gateway = Gateway(store)
-        self.allowance = {}
-
-    def inspect_allowance(self, secret, charge):
-        unit = "search" if charge == OH_SEARCH else "pdf"
-        cached = (secret, unit)
-        saved = self.allowance.get(cached)
-        if not saved or time.monotonic() - saved[1] > 30 or saved[0] < charge:
-            headers = {"Authorization": f"Bearer {secret}"} if secret else {}
-            response = self.transport.call("GET", "https://api.openalex.org/rate-limit", headers=headers)
-            try:
-                limits = response["rate_limit"]
-                remaining = Decimal(str(limits["daily_remaining_usd"])) * 1_000_000
-                prepaid = Decimal(str(limits["prepaid_balance_usd"]))
-                pricing = Decimal(str(limits["endpoint_costs_usd"][unit])) * 1_000_000
-                if prepaid != 0 or not remaining.is_finite() or not 0 <= pricing <= charge:
-                    raise ProviderError("openalex_free_allowance_unverified")
-            except (ArithmeticError, KeyError, TypeError, ValueError):
-                raise ProviderError("openalex_free_allowance_unverified") from None
-            saved = (int(remaining), time.monotonic())
-        if saved[0] < charge:
-            raise ProviderError("quota")
-        self.allowance[cached] = (saved[0] - charge, saved[1])
 
     def search(self, run, source, terms, purpose="discovery"):
         terms = " ".join(terms.split())
         key = "search:" + digest(f"{purpose}:{source}:{terms.casefold()}".encode())[:20]
         cached = self.store.result(run, key)
-        if cached is not None:
+        if cached is not None and (cached.get("status") == "success" or not self.store.retry_cycle(run)):
             return cached
         try:
             found = self._search(run, key, source, terms, purpose != "discovery")
@@ -294,6 +285,9 @@ class Research:
                 truncated=False,
                 at=time.time(),
             )
+            if (isinstance(error, Blocked) and purpose == "discovery"
+                    and error.status == "waiting_retry" and error.retry_at and error.retry_at > time.time()):
+                return {**record, "retry_at": error.retry_at}
         self.store.save(run, key, record)
         return record
 
@@ -326,6 +320,12 @@ class Research:
             else:
                 url = "https://api.semanticscholar.org/graph/v1/paper/search"
                 params = {"query": terms[:300], "limit": PAGE_SIZE, "fields": fields}
+        elif source == "arxiv-id":
+            ids = terms.split(",")
+            if not 1 <= len(ids) <= 3 or not all(ARXIV.fullmatch(item) for item in ids):
+                raise ValueError("Invalid arXiv citation identity.")
+            url, spacing, mode, route = "https://export.arxiv.org/api/query", 3, "bytes", "arxiv"
+            params = {"id_list": terms, "max_results": len(ids)}
         elif source == "arxiv":
             url, spacing, mode = "https://export.arxiv.org/api/query", 3, "bytes"
             clean = " ".join(re.findall(r"[\w.-]+", terms)[:10])
@@ -347,6 +347,10 @@ class Research:
                 raise ValueError("Invalid GitHub repository identity.")
             url, spacing, route = f"https://api.github.com/repos/{terms}", 2, "github"
             credentials = [("GITHUB_TOKEN", self.settings.get("GITHUB_TOKEN"))]
+        elif source == "crossref-id":
+            if not re.fullmatch(r"10\.\d{4,9}/[A-Za-z0-9._/-]+", terms):
+                raise ValueError("Invalid DOI citation identity.")
+            url, spacing, route = f"https://api.crossref.org/works/{quote(terms, safe='')}", 1, "crossref"
         elif source == "crossref":
             url, spacing = "https://api.crossref.org/works", 1
             params = {"query.bibliographic": terms[:300], "rows": PAGE_SIZE}
@@ -364,15 +368,29 @@ class Research:
                 headers["Authorization"] = f"Bearer {secret}"
             elif route == "openalex" and secret:
                 headers["Authorization"] = f"Bearer {secret}"
-            if route == "openalex":
-                self.inspect_allowance(secret, charge)
             if len(str(httpx.URL(url, params=request_params)).encode()) > 8000:
                 raise ProviderError("query_size")
             payload = self.transport.call("GET", url, mode=mode, params=request_params, headers=headers)
             try:
+                if source in ("arxiv", "arxiv-id"):
+                    if fromstring(payload).tag != "{http://www.w3.org/2005/Atom}feed":
+                        raise ValueError("Invalid arXiv search envelope.")
+                elif source not in ("github-id", "crossref-id"):
+                    rows = (
+                        payload.get("message", {}).get("items") if source == "crossref" else
+                        payload.get("recommendedPapers", payload.get("data")) if source == "related" else
+                        payload.get({"semantic": "results", "openalex": "results", "scholar": "data",
+                                     "github": "items"}[source])
+                    )
+                    if not isinstance(rows, list):
+                        raise ValueError("Invalid search result envelope.")
                 works = (
                     normalize("github", {"items": [payload]})
                     if source == "github-id"
+                    else normalize("crossref", {"message": {"items": [payload["message"]]}})
+                    if source == "crossref-id"
+                    else normalize("arxiv", payload)
+                    if source == "arxiv-id"
                     else normalize(source, payload)
                 )
             except (TypeError, ValueError, SyntaxError, AttributeError, KeyError):
@@ -518,24 +536,13 @@ class Research:
         keywords = {
             token for token in re.findall(r"[a-z0-9]+", " ".join(terms).lower()) if len(token) > 3
         }
-        manifests = {
-            "license",
-            "license.md",
-            "license.txt",
-            "pyproject.toml",
-            "package.json",
-            "requirements.txt",
-            "cargo.toml",
-            "go.mod",
-            "pom.xml",
-        }
         extensions = {".py", ".js", ".ts", ".rs", ".java", ".go", ".c", ".cpp", ".rb", ".sql"}
         docs = []
         source = []
         for item in manifest["entries"]:
             path = item["path"].lower()
             filename = path.rsplit("/", 1)[-1]
-            if filename in manifests:
+            if filename in REPOSITORY_MANIFESTS:
                 docs.append(item)
             suffix = "." + filename.rsplit(".", 1)[-1]
             if suffix in extensions and not set(path.split("/")) & {"vendor", "dist", "node_modules"}:
@@ -658,19 +665,16 @@ class Research:
 
         archive = bool(OPENALEX_PDF.fullmatch(url))
         anthology = bool(ACL_PDF.fullmatch(url) or ACL_ATTACHMENT.fullmatch(url))
-        if not (
-            archive or anthology or re.fullmatch(r"https://arxiv\.org/pdf/\d{4}\.\d{4,5}(?:v\d+)?", url)
-        ):
-            raise Blocked("Paper host is outside the fixed download allowlist.")
+        if not (archive or anthology or public_paper_pdf(url)):
+            raise Blocked("The source did not provide a supported HTTPS PDF location.")
         key = "pdf:" + digest(url.encode())[:20]
 
         def send(secret, repair):
             headers = {}
             if archive:
-                self.inspect_allowance(secret, OH_PDF)
                 headers = {"Authorization": f"Bearer {secret}"}
             payload = self.transport.call(
-                "GET", url, mode="bytes", limit=8 * 1024 * 1024, headers=headers
+                "GET", url, mode="bytes", limit=8 * 1024 * 1024, headers=headers, public_pdf=True
             )
             if not payload.startswith(b"%PDF-"):
                 raise ProviderError("unexpected_paper_format")
@@ -694,7 +698,17 @@ class Research:
 
 def fuse(attempts, run, limit=15):
     clusters = {}
-    ranks = defaultdict(float)
+    exact = {"arxiv-id", "crossref-id", "github-id"}
+    cited_attempts = {attempt["id"] for attempt in attempts if attempt.get("source") in exact}
+
+    def enrich(item, work):
+        for field in ("doi", "pdf", "scholar", "url", "archive", "year", "branch"):
+            if not item.get(field) and work.get(field):
+                item[field] = work[field]
+        if len(work["text"]) > len(item["text"]):
+            item["text"] = work["text"]
+            item["abstract_url"] = work.get("abstract_url") or work["url"]
+
     for attempt in attempts:
         for rank, work in enumerate(attempt["works"], 1):
             matches = [
@@ -708,19 +722,22 @@ def fuse(attempts, run, limit=15):
                 merged = clusters.pop(other)
                 item["keys"] = sorted(set(item["keys"] + merged["keys"]))
                 item["provenance"].extend(merged["provenance"])
-                item["versions"].extend(merged["versions"])
-                ranks[target] += ranks.pop(other)
+                item["versions"].extend(version for version in merged["versions"] if version not in item["versions"])
+                enrich(item, merged)
             item["provenance"].append({"attempt": attempt["id"], "rank": rank})
             version = {field: work[field] for field in ("url", "version", "pdf", "text")}
             if version not in item["versions"]:
                 item["versions"].append(version)
             item["keys"] = sorted(set(item["keys"] + work["keys"]))
-            for field in ("doi", "pdf", "scholar", "url", "archive"):
-                item[field] = item.get(field) or work.get(field) or ""
-            if len(work["text"]) > len(item["text"]):
-                item["text"] = work["text"]
-                item["abstract_url"] = work["url"]
-            ranks[target] += 1 / (60 + rank)
+            enrich(item, work)
+    ranks = {}
+    for key, item in clusters.items():
+        best = {}
+        for row in item["provenance"]:
+            attempt, rank = row["attempt"], row["rank"]
+            best[attempt] = min(rank, best.get(attempt, rank))
+        item["provenance"] = [{"attempt": attempt, "rank": rank} for attempt, rank in best.items()]
+        ranks[key] = sum(1 / (60 + rank) for rank in best.values()) + bool(cited_attempts.intersection(best))
     selected = sorted(clusters, key=lambda key: (-ranks[key], key))
     works = [
         {

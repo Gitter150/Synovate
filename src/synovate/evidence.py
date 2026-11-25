@@ -16,6 +16,20 @@ def payload_bytes(record):
     return len(json.dumps(record, ensure_ascii=False).encode())
 
 
+def record_batches(records, max_bytes=96_000, *, max_records=None):
+    """Batch complete records; every record appears exactly once, without a first-N cut."""
+    batch, size = [], 0
+    for row in records:
+        length = payload_bytes(row)
+        if batch and (size + length > max_bytes or max_records is not None and len(batch) >= max_records):
+            yield batch
+            batch, size = [], 0
+        batch.append(row)
+        size += length
+    if batch:
+        yield batch
+
+
 def evidence_packet(records, queries, max_bytes, *, priority=(), max_records=None):
     """Select whole records and expose omissions separately from evidence."""
     vocab = [terms(q) for q in queries if q]

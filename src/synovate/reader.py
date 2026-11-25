@@ -4,24 +4,31 @@ import re
 import pypdfium2 as pdfium
 from pydantic import Field
 from pypdf import PdfReader, PdfWriter
+from pypdf.errors import PdfReadError
 
 from .config import Blocked
-from .domain import Detail, Notes, Record
-from .evidence import terms
-from .storage import digest
+from .domain import Detail, Notes, Record, VisualCheck
+from .storage import digest, fingerprint
+
+REPOSITORY_MANIFESTS = {
+    "pyproject.toml", "package.json", "requirements.txt", "cargo.toml", "go.mod", "pom.xml",
+    "license", "license.md", "license.txt",
+}
 
 
 class Observation(Record):
     page: int = Field(ge=1, le=120)
     section: str = Field(min_length=1, max_length=160)
     description: Detail
-    quotation: str = Field(max_length=650)
+    quotation: str = Field(max_length=4000)
     visual: bool
     unknowns: Notes
 
 
 class Reading(Record):
-    observations: list[Observation] = Field(max_length=12)
+    observations: list[Observation] = Field(max_length=32)
+    follow_pages: list[int] = Field(default_factory=list, max_length=24)
+    unresolved_questions: list[str] = Field(default_factory=list, max_length=12)
 
 
 def page_batches(count, size=3):
@@ -33,10 +40,10 @@ def page_batches(count, size=3):
             break
 
 
-def render_page(document, index):
+def render_page(document, index, *, scale=2):
     page = document[index]
     try:
-        bitmap = page.render(scale=1.4)
+        bitmap = page.render(scale=scale)
         try:
             image = bitmap.to_pil()
             buffer = io.BytesIO()
@@ -48,10 +55,21 @@ def render_page(document, index):
         page.close()
 
 
-def render_original_page(raw, number):
+def render_original_page(raw, number, *, region=None):
     document = pdfium.PdfDocument(raw)
     try:
-        return render_page(document, number - 1)
+        if region is None:
+            return render_page(document, number - 1)
+        from PIL import Image
+        image = Image.open(io.BytesIO(render_page(document, number - 1, scale=3)))
+        left, top, right, bottom = region
+        if not (0 <= left < right <= 1 and 0 <= top < bottom <= 1):
+            raise ValueError("Crop coordinates must describe a normalized page region.")
+        cropped = image.crop((int(left * image.width), int(top * image.height),
+                              int(right * image.width), int(bottom * image.height)))
+        output = io.BytesIO()
+        cropped.save(output, format="PNG")
+        return output.getvalue()
     finally:
         document.close()
 
@@ -68,58 +86,63 @@ def extracted_page_text(document, index):
         page.close()
 
 
+def confirm_observations(models, run, operation, raw, number, records):
+    """Confirm on a whole page; give small/unclear details one readable crop pass."""
+    task = ("Confirm only listed observations legible on the original page. Return IDs exactly. "
+            "Transcribe prose verbatim by ID. For diagram relations leave transcription empty. "
+            "Do not infer unclear arrows, values or labels.")
+    image = render_original_page(raw, number)
+    proof = models.reason(run, operation, VisualCheck, task, records, image=image)
+    pending = [row for row in records if row["id"] not in proof["confirmed"]]
+    if pending:
+        # Overlapping quadrants preserve small labels and cross-boundary context.
+        regions = [(0, 0, .6, .6), (.4, 0, 1, .6), (0, .4, .6, 1), (.4, .4, 1, 1)]
+        crops = [render_original_page(raw, number, region=region) for region in regions]
+        try:
+            close = models.reason(run, operation + ":detail", VisualCheck,
+                task + " These are overlapping top-left, top-right, bottom-left and bottom-right crops of that page.",
+                pending, images=crops)
+        except Blocked as error:
+            if error.status == "cancelled":
+                raise
+            proof["uncertainties"].append("Detail rereading unavailable: " + str(error))
+            return proof, digest(image)
+        proof = {"confirmed": list(dict.fromkeys([*proof["confirmed"], *close["confirmed"]])),
+                 "transcription": {**proof.get("transcription", {}), **close.get("transcription", {})},
+                 "uncertainties": close["uncertainties"]}
+    return proof, digest(image)
+
+
 def source_passage(text, separate):
     text = " ".join(text.split())
-    return text if text and text in " ".join(separate.split()) else ""
-
-
-def prioritized_windows(windows, texts, questions):
-    if len(windows) <= 5:
-        return windows
-    vocabulary = set().union(*(terms(question) for question in questions))
-    def score(window):
-        text = " ".join(texts[number] for number in window)
-        return len(vocabulary & terms(text)) + bool(re.search(r"(?i)appendix|figure|table|supplement", text))
-
-    middle = sorted(windows[1:-1], key=score, reverse=True)[:3]
-    return [windows[0], *middle, windows[-1]]
-
-
-def move_referenced_window(windows, all_windows, index, observations, pages):
-    references = {
-        int(number)
-        for item in observations
-        for note in item["unknowns"]
-        for number in re.findall(r"(?i)\b(?:page|p\.)\s*(\d{1,3})\b", note)
-    }
-    unread = {entry["page"] for entry in pages if entry["status"] == "unread"}
-    target = references & unread
-    if not target or index + 1 >= len(windows):
-        return
-    used = windows[:index + 1]
-    match = next((window for window in all_windows if window not in used and target.intersection(window)), None)
-    if match:
-        if match in windows:
-            windows.remove(match)
-            windows.insert(index + 1, match)
-        else:
-            windows[index + 1] = match
+    if not text:
+        return ""
+    left = r"(?<!\w)" if text[0].isalnum() else ""
+    right = r"(?!\w)" if text[-1].isalnum() else ""
+    return text if re.search(left + re.escape(text) + right, " ".join(separate.split())) else ""
 
 
 def read_paper(run, work, research, models, store, questions=()):
-    cache = f"reader:v2:{work['id']}"
+    inputs = {key: work.get(key) for key in ("url", "pdf", "doi", "archive", "versions")}
+    cache = f"reader:v4:{work['id']}:{fingerprint([inputs, list(questions)])[:20]}"
     if (saved := store.result(run, cache)) is not None:
         return saved
     failures = []
     manifest = {"observations": [], "unread_reason": "No PDF on the supported public full-text hosts."}
     for url in research.resolve_pdf(run, work):
-        manifest = read_pdf(run, url, research, models, store, questions)
-        if manifest.get("page_count"):
+        candidate = read_pdf(run, url, research, models, store, questions)
+        if any(page["status"] == "oriented" for page in candidate["pages"]):
+            manifest = candidate
             break
-        failures.append({"url": url, "reason": manifest["unread_reason"]})
+        if not manifest.get("page_count") or candidate.get("page_count"):
+            manifest = candidate
+        failures.append({"url": url, "reason": candidate["unread_reason"]})
+        if candidate.get("provider_blocked"):
+            break
     if failures:
         manifest["alternative_failures"] = failures
-    if manifest.get("page_count") and manifest["url"].startswith("https://aclanthology.org/"):
+    inspected = any(page["status"] == "oriented" for page in manifest.get("pages", []))
+    if inspected and manifest["url"].startswith("https://aclanthology.org/"):
         try:
             supplement = research.find_supplement(run, manifest["url"])
             if supplement:
@@ -134,7 +157,7 @@ def read_paper(run, work, research, models, store, questions=()):
     return manifest
 
 
-def read_pdf(run, url, research, models, store, questions, supplementary=False):
+def read_pdf(run, url, research, models, store, questions, supplementary=False, selected_pages=None):
     file = store.root / "evaluations" / run / "papers" / (digest(url.encode())[:20] + ".pdf")
     manifest = {
         "url": url,
@@ -160,24 +183,20 @@ def read_pdf(run, url, research, models, store, questions, supplementary=False):
                 raise ValueError("Page counters disagree.")
             manifest["page_count"] = page_count
             manifest["pages"] = [{"page": i, "status": "unread"} for i in range(1, page_count + 1)]
-            all_windows = list(page_batches(page_count))
+            all_windows = ([list(range(1, page_count + 1))] if page_count <= 8 else list(page_batches(page_count, size=6)))
+            if selected_pages is not None:
+                pages = sorted({number for number in selected_pages if 1 <= number <= page_count})
+                all_windows = [pages] if pages else []
+            # Every shortlisted page receives a readable multimodal orientation.
+            # Targeted follow-ups occur after orientation, never in place of it.
             windows = all_windows[:]
-            if supplementary:
-                windows = windows[:1]
-            elif len(windows) > 5:
-                inventory = {}
-                for number in range(1, page_count + 1):
-                    try:
-                        inventory[number] = extracted_page_text(document, number - 1)
-                    except (ValueError, RuntimeError, pdfium.PdfiumError):
-                        inventory[number] = ""
-                windows = prioritized_windows(windows, inventory, questions)
+            manifest["phase"] = "orientation"
+            manifest["unresolved_questions"] = []
+            follow = set()
             for index, pages in enumerate(windows):
-                if index >= 6:
-                    break
                 store.boundary(run)
                 writer = PdfWriter()
-                texts = {}
+                texts, images = {}, {}
                 valid = []
                 for number in pages:
                     entry = manifest["pages"][number - 1]
@@ -189,6 +208,7 @@ def read_pdf(run, url, research, models, store, questions, supplementary=False):
                         continue
                     try:
                         image = render_page(document, number - 1)
+                        images[number] = image
                         entry["image_sha256"] = digest(image)
                     except (pdfium.PdfiumError, OSError, ValueError):
                         entry["status"] = "render_failed"
@@ -210,42 +230,102 @@ def read_pdf(run, url, research, models, store, questions, supplementary=False):
                     f"absent. Map the excerpt pages in order to these original page numbers: {valid}. "
                     "For textual evidence include a verbatim quotation. For visuals set visual=true and "
                     "describe legible observations. Mark unclear labels or cross-references in unknowns. "
+                    "Inspect every page. In follow_pages name original page numbers needing deeper reading, "
+                    "resolving figure/algorithm/appendix references against this excerpt where possible. "
+                    "List material unanswered questions in unresolved_questions. "
                     f"Prioritize relevant proposal questions supplied as untrusted data: {list(questions)!r}"
                 )
+                if selected_pages is not None:
+                    task = "Resolve the specific material comparison question on these pages. " + task
                 try:
                     reading = models.direct(
-                        run, f"reading:{version}:{index}", Reading, task, "pdf", excerpt.getvalue()
+                        run, f"reading:{version}:{fingerprint([valid, task])[:20]}", Reading,
+                        task, "pdf", excerpt.getvalue(),
                     )
                 except Blocked as error:
                     if error.status == "cancelled":
                         raise
                     manifest["unread_reason"] = str(error)
+                    manifest["provider_blocked"] = True
                     break
                 for number in valid:
                     manifest["pages"][number - 1]["status"] = "oriented"
+                store.progress(run, {"document": url, "pages_inspected": sum(
+                    page["status"] == "oriented" for page in manifest["pages"]),
+                    "page_count": len(selected_pages) if selected_pages is not None else page_count,
+                    "phase": "targeted rereading" if selected_pages is not None else "orientation"})
+                manifest["unresolved_questions"].extend(reading.get("unresolved_questions", []))
+                follow.update(n for n in reading.get("follow_pages", []) if 1 <= n <= page_count)
+                pending = []
                 for item in reading["observations"]:
                     number = item["page"]
                     if number not in valid:
+                        manifest["unresolved_questions"].append("An observation used a page outside its supplied unit.")
                         continue
                     quote = source_passage(item["quotation"], texts[number])
-                    if not (quote or item["visual"]):
-                        continue
                     observation = {
                         **item,
                         "quotation": quote,
                         "image_sha256": manifest["pages"][number - 1]["image_sha256"],
+                        "grounding": "exact_text" if quote and not item["visual"] else "unconfirmed",
                     }
+                    if item["visual"] or not quote:
+                        pending.append((observation, item["quotation"]))
                     if observation not in manifest["observations"]:
                         manifest["observations"].append(observation)
-                if not supplementary:
-                    move_referenced_window(windows, all_windows, index, reading["observations"], manifest["pages"])
+                if pending and hasattr(models, "reason"):
+                    proof_pages = sorted({item["page"] for item, _ in pending})
+                    records = [{"id": str(i), "page": item["page"], "text": item["description"],
+                                "quotation": quote, "visual": item["visual"]}
+                               for i, (item, quote) in enumerate(pending)]
+                    try:
+                        proof = models.reason(
+                            run, f"paper-visual:{version}:{fingerprint(records)[:20]}", VisualCheck,
+                            f"Confirm the listed observations on these complete original pages in image order: {proof_pages}. "
+                            "Use the record's page to select the image. Confirm only legible facts. "
+                            "Transcribe prose verbatim keyed by exact ID; diagram relations need no transcription. "
+                            "Do not infer illegible values or edges.", records, images=[images[n] for n in proof_pages],
+                        )
+                        for i, (item, _) in enumerate(pending):
+                            if str(i) not in proof["confirmed"]:
+                                continue
+                            transcription = proof.get("transcription", {}).get(str(i), "")
+                            if item["visual"]:
+                                item["grounding"] = "visual_relation"
+                            elif transcription:
+                                item.update(grounding="verified_transcription", quotation=transcription)
+                        # One targeted crop pass for material unresolved page detail in this unit.
+                        unresolved = [(i, item) for i, (item, _) in enumerate(pending) if item["grounding"] == "unconfirmed"]
+                        if unresolved:
+                            number = unresolved[0][1]["page"]
+                            page_records = [records[i] for i, item in unresolved if item["page"] == number]
+                            detail, _ = confirm_observations(models, run,
+                                f"paper-detail:{version}:{fingerprint(page_records)[:20]}", raw, number, page_records)
+                            for i, item in unresolved:
+                                if str(i) not in detail["confirmed"]:
+                                    continue
+                                transcription = detail.get("transcription", {}).get(str(i), "")
+                                if item["visual"]:
+                                    item["grounding"] = "visual_relation"
+                                elif transcription:
+                                    item.update(grounding="verified_transcription", quotation=transcription)
+                    except Blocked as error:
+                        if error.status == "cancelled":
+                            raise
+                        manifest.setdefault("visual_uncertainties", []).append(str(error))
+            manifest["reading_hints"] = sorted(follow)
+            manifest["phase"] = "consolidated"
+            manifest["unread_reason"] = ("Some pages could not be inspected." if any(
+                page["status"] != "oriented" for page in manifest["pages"]) else "")
+            manifest["termination"] = "coverage" if not manifest["unread_reason"] else "unavailable"
+            manifest["unresolved_questions"] = list(dict.fromkeys(manifest["unresolved_questions"]))
         finally:
             document.close()
     except Blocked as error:
         if error.status == "cancelled":
             raise
         manifest["unread_reason"] = str(error)
-    except (pdfium.PdfiumError, OSError, ValueError, KeyError):
+    except (pdfium.PdfiumError, PdfReadError, OSError, ValueError, KeyError):
         manifest["unread_reason"] = "The available PDF could not be mapped or rendered."
     return manifest
 
@@ -257,7 +337,7 @@ def work_evidence(works):
         def append(access, passage, locator, url, **more):
             records.append(
                 dict(
-                    id=f"{work['id']}:E{digest((access + locator + passage).encode())[:12]}",
+                    id=f"{work['id']}:E{fingerprint([access, locator, passage, url, more.get('version'), more.get('image_sha256'), more.get('blob_sha')])[:16]}",
                     work=work["id"],
                     access=access,
                     passage=passage,
@@ -279,20 +359,10 @@ def work_evidence(works):
                 )
                 line = end
         for file in work.get("files", []):
-            source = file["path"].lower()
+            source = file["path"].lower().rsplit("/", 1)[-1]
             access = (
                 "repository_document"
-                if source.endswith(
-                    (
-                        "license",
-                        "license.md",
-                        "requirements.txt",
-                        "package.json",
-                        "pyproject.toml",
-                        "pom.xml",
-                        ".mod",
-                    )
-                )
+                if source in REPOSITORY_MANIFESTS
                 else "code_inspected"
             )
             append(
@@ -317,7 +387,9 @@ def work_evidence(works):
             ("Supplement · ", reading.get("supplement", {})),
         ):
             for item in source.get("observations", []):
+                grounding = item.get("grounding", "unconfirmed" if item["visual"] else "exact_text")
                 append(
+                    "unverified_observation" if grounding == "unconfirmed" else
                     "visual_observation" if item["visual"] else "full_text",
                     item["description"] if item["visual"] else item["quotation"],
                     f"{prefix}Page {item['page']} · {item['section']}",
@@ -325,7 +397,17 @@ def work_evidence(works):
                     version=source["sha256"],
                     image_sha256=item["image_sha256"],
                     unknowns=item["unknowns"],
+                    grounding=grounding,
+                    confirmed=grounding != "unconfirmed",
                 )
         if not any(e["work"] == work["id"] for e in records):
             append("metadata_only", work["title"], "Title and metadata", work["url"])
-    return records
+    unique = {}
+    for record in records:
+        if record["id"] not in unique:
+            unique[record["id"]] = record
+        else:
+            previous = unique[record["id"]]
+            if "unknowns" in record:
+                previous["unknowns"] = list(dict.fromkeys([*previous.get("unknowns", []), *record["unknowns"]]))
+    return list(unique.values())

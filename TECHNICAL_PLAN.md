@@ -1,5 +1,7 @@
 # Synovate technical plan
 
+> **Current contract ? 24 November 2026:** Workflow 3 is defined in [docs/PROTOTYPE_ARCHITECTURE.md](docs/PROTOTYPE_ARCHITECTURE.md). It supersedes the historical spending/token caps, strict waiting-queue blocking, fixed-window reader and repeated-rubric design below. Earlier design and decision history is retained for provenance.
+
 Version: 0.4
 Updated: 2026-11-20, Asia/Calcutta  
 Status: Design baseline with an implemented local workflow. Live model and faculty-quality validation remain pending. See [implementation status](IMPLEMENTATION_STATUS.md).
@@ -171,7 +173,7 @@ If semester duration, team skills, hardware, or data access are missing, provide
 
 ## Budgets and recovery
 
-Current coding requirements: build and offline-test the spending guard before paid execution. Initial limits are USD 0.10/request, USD 0.50/evaluation, USD 1/day and USD 2 persistent pilot total; all live tests/retries count, and the pilot cap survives restarts and new evaluations. One paid call in flight; at most 20 paid attempts and 60 total model attempts per initial evaluation. Three attempts per operation includes SDK/transport retries, schema repair and standby failover, not three attempts per key. No automatic top-ups, cap increases or paid fallback for free stages. Section 9.1 of ARCHITECTURE.md defines charge reservation/reconciliation and the mandatory tests. These limits are requirements, not currently implemented protections.
+Current coding requirements: build and offline-test the spending guard before paid execution. Initial limits are USD 0.10/request, USD 0.50/evaluation, USD 1/day and USD 2 persistent pilot total; all live tests/retries count, and the pilot cap survives restarts and new evaluations. One paid call can be in flight. Each evaluation has at most 60 model attempts across paid and free routes. Three attempts per operation include SDK/transport retries, schema repair and standby failover, shared across keys. No automatic top-ups, cap increases or paid fallback for free stages. Section 9.1 of ARCHITECTURE.md defines charge reservation, reconciliation and required tests.
 
 Use all three configured Gemini keys as primary plus ordered standby credentials for eligible benign availability/credential failures. Track attempts and cooldowns across keys; stop when the bounded attempt budget is exhausted. A provider-wide outage may affect every key. Quota exhaustion is a wait/checkpoint event, not a reason to cycle accounts. Do not print .env or keys. Per-project/model quota accounting remains shared across stages using that project.
 

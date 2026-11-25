@@ -1,5 +1,7 @@
 # Synovate architecture and design
 
+> **Current contract ? 24 November 2026:** Workflow 3 is defined in [docs/PROTOTYPE_ARCHITECTURE.md](docs/PROTOTYPE_ARCHITECTURE.md). It supersedes the historical spending/token caps, strict waiting-queue blocking, fixed-window reader and repeated-rubric design below. Earlier design and decision history is retained for provenance.
+
 Version: 0.4
 Updated: 2026-11-20, Asia/Calcutta  
 Status: Design specification with a local implementation baseline. See [implementation status](IMPLEMENTATION_STATUS.md) for verified behavior and open acceptance gates.
@@ -524,7 +526,7 @@ Reconcile charged usage/cost when available. An uncertain timeout retains its re
 
 Initial ceilings: USD 0.50 per evaluation, USD 0.10 per request, USD 1 daily, USD 2 total pilot. Live smoke tests use at most USD 0.10 total and count toward daily/pilot totals. These are protective defaults, not estimates of adequate capacity. Raising them is an explicit operator action with a displayed remaining balance/ledger. Do not spend the rest of the balance to force a complete result.
 
-Set SDK automatic retries to zero where configurable; the application owns the shared attempt budget. If provider/internal retries cannot be disabled, document them and conservatively account for uncertain charges. Three attempts total includes primary, standbys, transport retry and schema repair for one operation. A schema repair is allowed once only if an attempt remains. Set at most 20 paid attempts and 60 total model attempts per initial evaluation, plus persisted graph-round/node-execution limits. Model-generated new IDs must not reset these limits. Retry only transient errors; circuit-break after three consecutive failures for a provider route and checkpoint rather than oscillating routes.
+Set SDK automatic retries to zero where configurable. The application owns the shared attempt budget. If provider or internal retries cannot be disabled, document them and conservatively account for uncertain charges. Three attempts total include the primary credential, standbys, transport retries and schema repair for one operation. A schema repair is allowed once only if an attempt remains. Allow 60 model attempts across paid and free routes, subject to persisted token, spending, graph round and node execution limits. Optional model operations reserve 12 attempts and 80,000 tokens for assessment. Optional reading leaves another 20,000 tokens for comparison. Model-generated new IDs must not reset these limits. Retry transient errors and checkpoint after three consecutive availability failures on a route.
 
 Deduplicate queries by provider, normalized query, filters and purpose. Reject a loop iteration with identical inputs/results and no new evidence. Keep the planned counter-search and verification allocation reserved; discovery cannot borrow it. Report writing, citation formatting and uploads use code and cannot start new research loops. No automated comparative benchmark runs until the single-synopsis smoke test is inspected.
 

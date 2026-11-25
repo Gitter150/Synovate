@@ -20,11 +20,11 @@ It reviews undergraduate computing project synopses against a rubric, compares p
 
 ![Synovate LangGraph workflow from synopsis upload to PDF and Word reports, with an optional loop from comparison back to discovery](synovate-workflow.png)
 
-LangGraph checkpoints state between stages. A local worker processes one evaluation at a time. The browser and terminal can submit to the same API. The comparison stage can request one further discovery round when the workflow budget allows it.
+LangGraph checkpoints state between stages. A local worker processes one evaluation at a time. The browser and terminal can submit to the same API. The comparison stage can request one further discovery round when a material comparison is unresolved.
 
 ## Where do the models fit?
 
-Gemini interprets the original PDF with its layout, tables, and diagrams. A separate text index supports quotation checks. DeepSeek, routed through OpenRouter, handles tasks such as comparison, assessment, and verification. Python handles orchestration, evidence validation, budget checks, and report rendering.
+Gemini interprets the original PDF with its layout, tables, and diagrams. A separate text index supports quotation checks. DeepSeek, routed through OpenRouter, handles tasks such as comparison, assessment, and verification. Python handles orchestration, evidence validation, usage recording, and report rendering.
 
 ## Who determines the verdict?
 
@@ -40,7 +40,7 @@ Three curated development proposals test different behaviors. The expected outco
 
 ## What happens when a provider fails or costs rise?
 
-The worker records attempts, applies per-request and cumulative limits, and keeps retries bounded. It can resume compatible saved work from checkpoints. Some unavailable sources limit coverage, and the report exposes uncertainty rather than certifying a conclusion from missing evidence.
+The worker records usage and keeps three attempts per logical operation, including document fallback. Waiting jobs release the execution slot and can resume from compatible checkpoints. Source failures limit coverage; unresolved scientific comparisons cannot support a strong originality conclusion. Internal dollar and cumulative token gates have been removed. See [the current architecture](PROTOTYPE_ARCHITECTURE.md).
 
 ## What should I show in a short demo?
 

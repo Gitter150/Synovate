@@ -17,15 +17,79 @@ from synovate.assessment import (
     resolve_judgments,
 )
 from synovate.config import Blocked, Settings
-from synovate.domain import Probe, RubricVerification
+from synovate.domain import Probe, RubricCriterion
 from synovate.evidence import evidence_packet
-from synovate.gateway import AssessmentReserve
+from synovate.guidance import report_guidance
 from synovate.intake import pdf_text_index, synopsis_text_evidence
 from synovate.models import Models
-from synovate.reader import move_referenced_window, page_batches, prioritized_windows, work_evidence
+from synovate.reader import page_batches, work_evidence
+from synovate.research import Research, fuse, paper, public_citation_queries
 from synovate.storage import Store, atomic, fingerprint
 from synovate.transport import Transport
 from synovate.workflow import Evaluation, submit_frozen_assessment
+
+
+def test_explicit_research_citations_are_bounded_and_rank_above_generic_hits():
+    text = ("https://arxiv.org/html/2109.05257v2 https://arxiv.org/pdf/2109.05257 "
+            "https://arxiv.org/abs/1803.03639 https://doi.org/10.1145/3534678.3539339.")
+    assert public_citation_queries(text) == [
+        {"source": "arxiv-id", "terms": "2109.05257,1803.03639"},
+        {"source": "crossref-id", "terms": "10.1145/3534678.3539339"},
+    ]
+    cited, generic = paper("A cited paper"), paper("A generic keyword hit")
+    results, _ = fuse([
+        {"id": "broad", "source": "crossref", "works": [generic]},
+        {"id": "exact", "source": "arxiv-id", "works": [cited]},
+    ], "run", limit=1)
+    assert results[0]["title"] == cited["title"]
+
+
+def test_lookups_send_exact_citation_ids_and_return_normalized_works(tmp_path):
+    def respond(request):
+        if request.url.host == "export.arxiv.org":
+            assert request.url.params["id_list"] == "2109.05257"
+            assert "search_query" not in request.url.params
+            return httpx.Response(200, content=(
+                '<feed xmlns="http://www.w3.org/2005/Atom"><entry>'
+                '<id>https://arxiv.org/abs/2109.05257v2</id><title>Exact preprint</title>'
+                '<summary>Citable abstract.</summary></entry></feed>'
+            ).encode())
+        assert request.url.path.endswith("/works/10.1145/3534678.3539339")
+        return httpx.Response(200, json={"message": {
+            "title": ["Exact DOI record"], "URL": "https://doi.org/10.1145/3534678.3539339",
+            "DOI": "10.1145/3534678.3539339",
+        }})
+
+    store = Store(Settings(tmp_path, {}))
+    run = store.submit("exact", "input.txt", b"project", "txt", "")
+    assert store.claim() == run
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        research = Research(store, Transport(client))
+        assert research.search(run, "arxiv-id", "2109.05257")["works"][0]["title"] == "Exact preprint"
+        assert research.search(run, "crossref-id", "10.1145/3534678.3539339")["works"][0]["title"] == "Exact DOI record"
+
+
+def test_report_keeps_actionable_repairs_even_when_novelty_screening_has_no_result():
+    report = {
+        "review": {"verdict": "needs_revision", "judgments": [
+            {"criterion": "evaluation", "assessment": "revision", "reason": "Biased estimate.",
+             "evidence": ["T1"], "repair_argument": {"repair": "Reserve a separate test set."}},
+            {"criterion": "technical", "assessment": "uncertain", "reason": "No firm evidence.",
+             "evidence": ["T1"], "repair_argument": {"repair": "Invented repair."}},
+        ]},
+        "proposal_evidence": [{"id": "T1", "access": "verified_passage",
+                               "passage": "See https://github.com/example/baseline."}],
+        "works": [{"kind": "repo", "title": "example/baseline", "id": "W1"}],
+        "evidence": [{"id": "E1", "work": "W1", "access": "readme"}],
+    }
+    guidance = report_guidance(report)
+    assert [a["change"] for a in guidance["academic_actions"]] == ["Reserve a separate test set."]
+    assert guidance["ideas"] == [] and guidance["investigation"]["evidence"] == ["T1"]
+    assert guidance["cited_repositories"] == [{"work": "W1", "evidence": ["T1", "E1"]}]
+    # A similarly prefixed repository name must not satisfy the link match.
+    assert report_guidance({**report, "works": [{"kind": "repo", "title": "example/base", "id": "W1"}]})[
+        "cited_repositories"
+    ] == []
 
 
 def test_middle_text_is_retained_and_selected_as_a_complete_span():
@@ -53,13 +117,7 @@ def test_later_paper_observations_and_referenced_windows_are_available():
     work["reading"]["observations"].reverse()
     assert {item["id"] for item in work_evidence([work])} == {item["id"] for item in records}
     windows = list(page_batches(22))
-    text = {i: "" for i in range(1, 23)}
-    text[17] = "The unique spatial interpolation method explains the baseline."
-    chosen = prioritized_windows(windows, text, ["spatial interpolation"])
-    assert any(17 in window for window in chosen)
-    move_referenced_window(chosen, windows, 0, [{"unknowns": ["See page 15."]}],
-                           [{"page": i, "status": "unread"} for i in text])
-    assert 15 in chosen[1] and len(chosen) == 5
+    assert set(sum(windows, [])) == set(range(1, 23))
 
 
 def test_source_without_a_readable_passage_cannot_establish_a_method_difference():
@@ -114,14 +172,16 @@ def test_comparison_checks_can_recover_a_draft_with_no_meaningful_reason():
     draft = {"id": "run:C1", "claim": "run:S1", "work": "run:W1",
              "primary_evidence": ["E1", "E2"], "evidence": ["run:S1", "E1", "E2"],
              "type": "comparison", "text": "test"}
-    sources = {"E1": {"access": "readme"}}
+    sources = {"E1": {"access": "readme", "passage": "Both use documented time slots."}}
     selected, = comparison_inputs([draft], {"run:S1"}, sources)
     assert selected["evidence"] == ["run:S1", "E1"] and selected["primary_evidence"] == ["E1"]
     assert "text" not in selected
     analysis = {"comparisons": [{"assertion": "run:C1", "relationship": "unknown", "reason": "test", "evidence": ["E1"]}]}
-    finding = {"assertion": "run:C1", "relationship": "partial_overlap", "reason": "Both use documented time slots."}
+    finding = {"assertion": "run:C1", "relationship": "partial_overlap", "reason": "Both use documented time slots.",
+        "shared_feature": {"feature": "Time slots", "synopsis_quote": "Use time slots.", "synopsis_evidence": "run:S1",
+                           "source_quote": "Both use documented time slots.", "source_evidence": "E1"}}
     for refs, status in [(["E2"], "uncertain"), (["E1"], "supported")]:
-        support, = apply_comparison_checks(analysis, [draft], [{**finding, "evidence": refs}], sources)
+        support, = apply_comparison_checks(analysis, [draft], [{**finding, "evidence": refs}], sources, {"run:S1": "Use time slots."})
         assert support["status"] == status
     assert analysis["comparisons"][0]["relationship"] == "partial_overlap"
     assert analysis["comparisons"][0]["reason"] == finding["reason"]
@@ -137,21 +197,50 @@ def test_wrong_draft_citation_can_be_replaced_from_the_named_works_inventory():
     recover_comparison_sources([assertion], evidence, [{"id": "run:S1", "text": "Compute a dispatch schedule."}])
     assert assertion["primary_evidence"] == ["primary"]
     assert assertion["evidence"] == ["run:S1", "primary"]
+    analysis = {"comparisons": [{"assertion": "run:C1"}]}
+    assertion["id"] = "run:C1"
+    sources = {"primary": evidence[-1]}
+    model = {"assertion": "run:C1", "relationship": "overlap", "reason": "Matches", "evidence": ["primary"]}
+    apply_comparison_checks(analysis, [assertion], [model], sources, {"run:S1": "Compare dispatch schedules."})
+    assert analysis["comparisons"][0]["relationship"] == "unknown"
+
+
+def test_visual_confirmation_without_prose_transcription_stays_unconfirmed(tmp_path, monkeypatch):
+    store = Store(Settings(tmp_path, {}))
+    raw = b"Frozen document fixture"
+    run = store.submit("visual-prose", "synopsis.pdf", raw, "pdf", "", prepared=raw)
+    job = Evaluation(store, run, Transport())
+    from synovate.storage import digest
+
+    job.save("proposal", {"manifest": [{"document_sha256": digest(raw)}]})
+    monkeypatch.setattr("synovate.reader.render_original_page", lambda *_: b"rendered page")
+    visual_id, prose_id = f"{run}:V1", f"{run}:S1"
+    monkeypatch.setattr(job.models, "reason", lambda *_, **__: {
+        "confirmed": [visual_id, prose_id], "uncertainties": [], "transcription": {},
+    })
+    locators = [{"id": ref, "medium": "pdf", "locator": 1, "access": access, "text": "Observation"}
+                for ref, access in [(visual_id, "visual_observation"), (prose_id, "model_observation")]]
+    review, unconfirmed = job.review_visuals(locators, {visual_id, prose_id})
+    assert unconfirmed == {prose_id}
+    assert [row["id"] for row in review["records"]] == [visual_id]
 
 
 @pytest.mark.parametrize(("quote", "expected"), [("Computes overlap.", "partial_overlap"), ("Invented.", "unknown")])
-def test_grounded_shared_feature_can_be_credited_without_equating_the_whole_design(quote, expected):
+@pytest.mark.parametrize("proof_field", ["shared_feature", "documented_contrast"])
+def test_grounded_feature_can_be_credited_without_equating_the_whole_design(quote, expected, proof_field):
     claim, passage, identifier = "run:S1", "run:W1:E1", "run:C1"
     proposal = {claim: "It computes overlap in a new interface."}
     sources = {passage: {"access": "readme", "passage": "Computes overlap."}}
     analysis = {"comparisons": [{"assertion": identifier, "relationship": "unknown"}]}
     assertion = {"id": identifier, "claim": claim, "evidence": [claim, passage], "primary_evidence": [passage]}
     model_output = {"assertion": identifier, "relationship": "unknown", "reason": "The interface is unresolved.",
-                    "evidence": [passage], "shared_feature": {
+                    "evidence": [passage], proof_field: {
                         "feature": "Overlap scoring", "synopsis_quote": "computes overlap", "synopsis_evidence": claim,
                         "source_quote": quote, "source_evidence": passage,
                     }}
     apply_comparison_checks(analysis, [assertion], [model_output], sources, proposal)
+    if expected == "partial_overlap" and proof_field == "documented_contrast":
+        expected = "documented_contrast"
     assert analysis["comparisons"][0]["relationship"] == expected
     assert "The interface is unresolved." in analysis["comparisons"][0]["reason"]
 
@@ -281,7 +370,7 @@ def test_model_reuse_binds_exact_prompt_and_evidence_before_network(tmp_path):
     for prompt, span in [("Revised prompt", "original"), ("Interpret", "revised span")]:
         with pytest.raises(Blocked, match="saved revision"):
             restarted.reason(run, "probe", Probe, prompt, {"span": span}, smoke=True)
-    assert len(paths) == 2
+    assert len(paths) == 1
     provenance = store.result(run, "request:probe")
     assert len(provenance["payload_sha256"]) == 64 and "original" not in json.dumps(provenance)
 
@@ -359,13 +448,16 @@ def test_changing_only_repair_scope_cannot_increase_verdict_severity():
     assert uncertain["assessment"] == "uncertain" and uncertain["unresolved_scope"]
 
 
-def test_optional_second_comparison_preserves_first_when_assessment_capacity_is_reserved(tmp_path):
+@pytest.mark.parametrize("changed_version", [False, True])
+def test_optional_second_comparison_preserves_first_when_assessment_capacity_is_reserved(tmp_path, changed_version):
     store = Store(Settings(tmp_path, {}))
     run = store.submit("refine", "input.txt", b"project", "txt", "")
     job = Evaluation(store, run, Transport())
     original = dict(id="run:W1", keys=["doi:first"], text="Original method",
                     title="First", kind="paper", url="https://example.com/one", year=2020)
     additional = {**original, "id": "run:W2", "keys": ["doi:second"], "title": "Second"}
+    if changed_version:
+        additional = {**original, "url": "https://example.com/new-version"}
     job.save("works:0", {"selected": [original], "found": 1})
     job.save("works:1", {"selected": [additional], "found": 2})
     job.save("proposal", {"evidence": [], "content": {"unknowns": []}})
@@ -373,7 +465,7 @@ def test_optional_second_comparison_preserves_first_when_assessment_capacity_is_
 
     class Model:
         def reason(self, *args, **kwargs):
-            raise AssessmentReserve("The remaining model budget is reserved for assessment and verification.")
+            raise Blocked("The remaining model budget is reserved for assessment and verification.")
 
     job.models = Model()
     job.compare({"round": 1})
@@ -457,10 +549,10 @@ def test_unanswered_defect_challenge_keeps_observation_and_citation_without_a_ra
 
 def test_rubric_accepts_a_complete_explanation_within_a_bounded_field():
     explanation = "A documented assumption needs to be checked before deployment. " * 5
-    row = {"criterion": "technical", "reason": explanation, "synopsis_evidence": ["T1"]}
-    assert RubricVerification.model_validate({"sound": [row], "defects": []}).sound[0].reason == explanation
-    with pytest.raises(ValidationError, match="at most 480 characters"):
-        RubricVerification.model_validate({"sound": [{**row, "reason": explanation * 2}], "defects": []})
+    row = {"status": "sound", "reason": explanation, "synopsis_evidence": ["T1"]}
+    assert RubricCriterion.model_validate(row).reason == explanation
+    with pytest.raises(ValidationError, match="at most 2400 characters"):
+        RubricCriterion.model_validate({**row, "reason": explanation * 10})
 
 
 @pytest.mark.parametrize(("provided", "expected"), [(True, "revision"), (False, "uncertain")])

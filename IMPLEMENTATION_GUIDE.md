@@ -1,5 +1,7 @@
 # Synovate implementation guide for GPT-6.1 Sol
 
+> **Current contract ? 24 November 2026:** Workflow 3 is defined in [docs/PROTOTYPE_ARCHITECTURE.md](docs/PROTOTYPE_ARCHITECTURE.md). It supersedes the historical spending/token caps, strict waiting-queue blocking, fixed-window reader and repeated-rubric design below. Earlier design and decision history is retained for provenance.
+
 Updated: 2026-11-21  
 Status: Coding handoff and acceptance checklist. See [implementation status](IMPLEMENTATION_STATUS.md) for the current implementation and acceptance evidence.
 

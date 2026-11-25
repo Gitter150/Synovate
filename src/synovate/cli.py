@@ -40,8 +40,7 @@ def doctor(store, live):
         "openalex_configured": bool(settings.credentials("openalex")),
         "semantic_scholar_configured": bool(settings.get("SEMANTIC_SCHOLAR_API_KEY")),
         "github_configured": bool(settings.get("GITHUB_TOKEN")),
-        "limits_micro_usd": settings.limits,
-        "ceiling_conflicts": settings.conflicts,
+        "usage_policy": "observational; provider limits and bounded retries apply",
         "gemini_smoke_verified": store.verified("gemini_probe") == models.signature("gemini"),
         "router_smoke_verified": store.verified("router_probe") == models.signature("router"),
         "paid_recorded_or_reserved_micro_usd": {
@@ -90,11 +89,10 @@ def smoke(store, route):
         if models.store.verified(f"{route}_probe") == models.signature(route):
             return "Capability smoke test already recorded for this configuration."
         if route == "router":
-            models.check_key(15_000)
             meta = models.metadata()
-            if store.settings.provider not in meta.get("router_eligible_endpoints", []):
+            if not meta.get("router_eligible_endpoints"):
                 raise Blocked(
-                    "The configured endpoint is missing verified catalog capabilities or falls outside reviewed pricing."
+                    "The model catalog did not list an endpoint supporting the requested capabilities."
                 )
         else:
             if not store.settings.credentials("gemini"):

@@ -73,6 +73,9 @@ export function renderProgress(root, data, action, onReport) {
   stats.append(stat("Records found", data.sources_found), stat("Sources inspected", data.sources_inspected));
   const elapsed = Math.max(0, Math.floor((data.server_time - data.created) / 60));
   side.append(stats, element("p", elapsed ? elapsed + " min since submission" : "Less than a minute since submission", "muted"));
+  if (data.reading_progress) side.append(element("p",
+    "Paper " + (data.reading_progress.phase || "orientation") + ": " + data.reading_progress.pages_inspected + " of " + data.reading_progress.page_count +
+    " pages inspected", "muted"));
   const detail = element("details");
   detail.open = currentDetails;
   detail.append(element("summary", "Usage details"),
@@ -80,6 +83,8 @@ export function renderProgress(root, data, action, onReport) {
     element("p", "Tokens used or reserved · " + data.usage.reserved_tokens.toLocaleString()),
     element("p", "Recorded or reserved cost · US$" + (data.usage.cost_microus / 1e6).toFixed(4)),
     element("small", "An in-flight request may finish before cancellation takes effect."));
+  if (data.usage.unreported_cost_attempts) detail.append(element("small",
+    data.usage.unreported_cost_attempts + " paid request(s) have unreported cost; the total is provisional."));
   side.append(detail);
   grid.append(flow, side);
   root.append(grid);
@@ -112,6 +117,7 @@ const relationshipStatus = {
   overlap: ["Overlap", "caution"],
   partial_overlap: ["Partial overlap", "caution"],
   supported_difference: ["Supported difference", "positive"],
+  documented_contrast: ["Documented contrast", "neutral"],
   unknown: ["Unresolved", "neutral"],
 };
 const rubricStatus = {
@@ -185,6 +191,10 @@ export function renderReport(root, report, data, onProgress, action, onError) {
   const verdicts = {acceptable: "Acceptable", needs_revision: "Needs revision", unacceptable: "Major redesign required"};
   const verdict = panel(verdicts[review?.verdict] || "Evaluation incomplete");
   verdict.classList.add("verdict");
+  const blocker = report.incomplete_reason === "operational" && report.incomplete_detail;
+  if (blocker) {
+    verdict.append(element("p", `The workflow could not finish a required verification. ${blocker}`));
+  }
   verdict.append(element("p", review?.reason || report.issue || "A supported verdict is unavailable."));
   const downloads = element("div", "", "actions");
   for (const [extension, name] of [["docx", "Word"], ["pdf", "PDF"]]) {
@@ -220,8 +230,10 @@ export function renderReport(root, report, data, onProgress, action, onError) {
   const stack = element("div", "", "blocks");
   const sections = {};
   for (const [id, text, title] of [
+    ["improvements", "Academic improvements", "Academic improvement suggestions"],
+    ["recommendations", "Novelty", "Novelty recommendations"],
     ["proposal", "Proposal", "Proposal interpretation"], ["related", "Related work", "Related work and comparisons"],
-    ["rubric", "Rubric", "Academic and feasibility findings"], ["recommendations", "Recommendations", "Recommendations"],
+    ["rubric", "Rubric", "Academic and feasibility findings"],
     ["coverage", "Coverage", "Search coverage and limitations"],
   ]) {
     const link = element("a", text);
@@ -231,7 +243,20 @@ export function renderReport(root, report, data, onProgress, action, onError) {
     stack.append(sections[id]);
   }
   root.append(nav, stack);
-  const {proposal, related, rubric, recommendations, coverage} = sections;
+  const {proposal, related, rubric, improvements, recommendations, coverage} = sections;
+  const guidance = report.guidance || {};
+  for (const action of guidance.academic_actions || []) {
+    const {row, body} = resultDisclosure(action.change,
+      report.rubric?.criteria?.[action.criterion], rubricStatus[action.level]);
+    body.append(element("p", action.reason));
+    attach(body, action.evidence);
+    improvements.append(row);
+  }
+  if (!guidance.academic_actions?.length) {
+    improvements.append(element("p", review?.verdict === "acceptable"
+      ? "No changes are required by the rubric."
+      : "No confirmed repair is available.", "muted"));
+  }
   if (report.proposal) {
     proposal.append(element("p", report.proposal.summary));
     const original = element("a", "Download synopsis for locator review");
@@ -258,6 +283,8 @@ export function renderReport(root, report, data, onProgress, action, onError) {
   ]));
   const researchGrid = element("div", "", "research-grid");
   const comparisonList = element("div", "", "result-list");
+  const unresolvedList = disclosure("Unresolved comparisons (" +
+    (comparisons.length - comparisonsResolved) + ")");
   const workList = element("div", "", "result-list");
   comparisonList.append(element("h3", "Claim comparisons"));
   workList.append(element("h3", "Source library"));
@@ -276,9 +303,22 @@ export function renderReport(root, report, data, onProgress, action, onError) {
     body.append(element("p", item.reason));
     if (item.uncertainty?.length) body.append(list(item.uncertainty));
     attach(body, item.evidence || []);
-    comparisonList.append(row);
+    (item.relationship === "unknown" ? unresolvedList : comparisonList).append(row);
   }
-  if (!comparisons.length) comparisonList.append(element("p", "No claim comparisons are available.", "muted"));
+  if (!comparisonsResolved) comparisonList.append(element("p",
+    "No claim relationship was verified within the available evidence.", "muted"));
+  if (comparisons.length > comparisonsResolved) comparisonList.append(unresolvedList);
+  if (guidance.cited_repositories?.length) {
+    comparisonList.append(element("h3", "Repositories cited by the synopsis"));
+    for (const item of guidance.cited_repositories) {
+      const work = works.get(item.work);
+      if (!work) continue;
+      const {row, body} = resultDisclosure(work.title, "Synopsis citation and repository documentation");
+      if (work.url) body.append(external(work.url, "Open repository ↗"));
+      attach(body, item.evidence);
+      comparisonList.append(row);
+    }
+  }
   if (!works.size) workList.append(element("p", "No related works were recorded.", "muted"));
   for (const work of works.values()) {
     const ids = [...sources.values()].filter((entry) => entry.work === work.id).map((entry) => entry.id);
@@ -351,9 +391,17 @@ export function renderReport(root, report, data, onProgress, action, onError) {
     if (perspectives.childElementCount) rubric.append(perspectives);
   }
   if (report.gaps?.length) recommendations.append(element("h3", "Gaps to address"), list(report.gaps));
-  for (const item of report.recommendations || []) {
+  for (const idea of [...(guidance.ideas || []), ...(guidance.investigation ? [guidance.investigation] : [])]) {
+    const {row, body} = resultDisclosure(idea.change, "", ["Originality unverified", "neutral"]);
+    body.append(element("p", idea.mechanism), element("strong", "How to test it"), element("p", idea.experiment));
+    attach(body, idea.evidence);
+    recommendations.append(row);
+  }
+  const screened = guidance.screened_recommendations || report.recommendations || [];
+  for (const item of screened) {
     const node = disclosure(item.change);
-    node.append(element("small", human(item.priority) + " · " + human(item.status)));
+    node.append(element("small", human(item.priority) + " · " +
+      (item.status === "unresolved" ? "Originality unverified" : human(item.status))));
     for (const [key, title] of [["mechanism", "Mechanism"], ["motivation", "Motivation"], ["distinction", "Prior art"],
       ["baseline", "Baseline"], ["data", "Data plan"], ["metrics", "Metrics"], ["experiment", "Experiment"],
       ["resources", "Resources"], ["success", "Success criterion"], ["failure", "Failure condition"]]) {
@@ -369,7 +417,11 @@ export function renderReport(root, report, data, onProgress, action, onError) {
     attach(node, item.evidence);
     recommendations.append(node);
   }
-  if (!report.recommendations?.length) recommendations.append(element("p", "No recommendations were retained.", "muted"));
+  if (!screened.length && !guidance.ideas?.length && !guidance.investigation) {
+    recommendations.append(element("p", review?.verdict === "acceptable"
+      ? "No novelty change is required for this verdict."
+      : "The evidence review did not identify a grounded novelty direction.", "muted"));
+  }
   const limitations = [...(report.limitations || []), ...(review?.unresolved || [])];
   if (limitations.length) coverage.append(list(limitations));
   const log = disclosure("Search log");

@@ -15,6 +15,7 @@ from reportlab.platypus import LongTable, Paragraph, SimpleDocTemplate, Spacer, 
 
 from .assessment import RUBRIC
 from .config import Blocked
+from .guidance import assessment_interruption, report_guidance
 from .research import https
 from .storage import atomic, digest
 
@@ -33,11 +34,13 @@ def clean_text(text):
 
 
 def sections(report):
+    rubric = report.get("rubric") or RUBRIC
     proposal = report.get("proposal") or {}
     review = report.get("review") or {}
     works = {item["id"]: item for item in report["works"]}
     claims = {item["id"]: item for item in report["proposal_evidence"]}
     evidence = {item["id"]: (i, item) for i, item in enumerate(report["evidence"], 1)}
+    guidance = report_guidance(report)
 
     def refs(ids):
         return " ".join(
@@ -49,14 +52,44 @@ def sections(report):
         )
 
     yield "h", VERDICTS[review.get("verdict")], ""
+    interruption = assessment_interruption(report)
+    if interruption.get("incomplete_reason") == "operational":
+        yield "p", "The workflow could not finish a required verification. " + interruption["incomplete_detail"], ""
     yield "p", review.get("reason", report.get("issue") or "Assessment was interrupted."), ""
     if report["demo"]:
         yield "p", "Offline demonstration · synthetic source records and scripted reasoning.", ""
     yield (
         "p",
-        f"Evaluation {report['id']} · Report v{report['version']} · Rubric v{RUBRIC['version']}",
+        f"Evaluation {report['id']} · Report v{report['version']} · Rubric v{rubric['version']}",
         "",
     )
+    yield "h", "Academic improvement suggestions", ""
+    for action in guidance["academic_actions"]:
+        yield "p", f"{rubric['criteria'][action['criterion']]} · {action['change']} {refs(action['evidence'])}", ""
+        yield "p", action["reason"], ""
+    if not guidance["academic_actions"]:
+        yield "p", ("No changes are required by the rubric." if review.get("verdict") == "acceptable"
+                    else "No confirmed repair is available."), ""
+    yield "h", "Novelty recommendations", ""
+    for idea in [*guidance["ideas"], *filter(None, [guidance["investigation"]])]:
+        yield "p", f"{idea['change']} · Originality unverified {refs(idea['evidence'])}", ""
+        yield "p", idea["mechanism"], ""
+        yield "p", idea["experiment"], ""
+    if not guidance["ideas"] and not guidance["investigation"] and not guidance["screened_recommendations"]:
+        yield "p", ("No novelty change is required for this verdict." if review.get("verdict") == "acceptable"
+                    else "The evidence review did not identify a grounded novelty direction."), ""
+    for item in guidance["screened_recommendations"]:
+        yield "p", f"{item['priority'].replace('_', ' ').title()} · {item['change']}", ""
+        for field, label in (
+            ("mechanism", "Mechanism"), ("motivation", "Motivation"), ("distinction", "Prior-art distinction"),
+            ("baseline", "Baseline"), ("data", "Data plan"), ("metrics", "Metrics"), ("experiment", "Experiment"),
+            ("resources", "Resources"), ("success", "Success criterion"), ("failure", "Failure condition"),
+        ):
+            yield "p", f"{label} · {item[field]}", ""
+        yield "p", f"Prior-art status · {item['status'].replace('_', ' ')} {refs(item['evidence'])}", ""
+        for key in item["related"]:
+            if key in works:
+                yield "p", works[key]["title"], works[key]["url"]
     if proposal:
         yield "h", "Proposal interpretation", ""
         yield "p", proposal["summary"], ""
@@ -70,8 +103,18 @@ def sections(report):
                 yield "p", " · ".join(details["labels"] + details["edges"] + details["uncertainty"]), ""
         for item in proposal["contradictions"] + proposal["unknowns"]:
             yield "p", item, ""
-    yield "h", "Claim comparisons", ""
-    if report["comparisons"]:
+    if guidance["cited_repositories"]:
+        yield "h", "Repositories cited by the synopsis", ""
+        for citation in guidance["cited_repositories"]:
+            work = works[citation["work"]]
+            yield "p", f"{work['title']} {refs(citation['evidence'])}", work["url"]
+    for heading, comparisons in (
+        ("Evidence-backed claim comparisons", [c for c in report["comparisons"] if c["relationship"] != "unknown"]),
+        ("Unresolved claim comparisons", [c for c in report["comparisons"] if c["relationship"] == "unknown"]),
+    ):
+        if not comparisons:
+            continue
+        yield "h", heading, ""
         yield (
             "table",
             [
@@ -86,11 +129,11 @@ def sections(report):
                         ]
                     ),
                 )
-                for c in report["comparisons"]
+                for c in comparisons
             ],
             "",
         )
-    else:
+    if not report["comparisons"]:
         yield "p", "No claim comparisons are available.", ""
     if review:
         yield "h", "Academic assessment", ""
@@ -103,7 +146,7 @@ def sections(report):
             citation = refs(qualified.get(f"{report['id']}:{key}", []))
             yield "p", f"{label} · {review[key]} {citation}".rstrip(), ""
         for finding in review["judgments"]:
-            criterion = RUBRIC["criteria"][finding["criterion"]]
+            criterion = rubric["criteria"][finding["criterion"]]
             yield "p", f"{criterion} · {finding['assessment'].replace('_', ' ')}", ""
             for detail in (finding, *finding.get("additional_defects", [])):
                 yield "p", f"{detail['reason']} {refs(detail['evidence'])}", ""
@@ -111,29 +154,8 @@ def sections(report):
                     yield "p", f"Proposed repair · {repair.get('repair', '')} {repair.get('core_effect', '')}".rstrip(), ""
             for assumption in finding["assumptions"]:
                 yield "p", f"Assumption or missing information · {assumption}", ""
-    yield "h", "Recommendations", ""
     for gap in report["gaps"]:
         yield "p", f"Question raised in comparison · {gap}", ""
-    if not report["recommendations"]:
-        yield "p", "No recommendations were retained in this evaluation.", ""
-    for item in report["recommendations"]:
-        yield "p", f"{item['priority'].replace('_', ' ').title()} · {item['change']}", ""
-        for field, label in (
-            ("mechanism", "Mechanism"),
-            ("motivation", "Motivation"),
-            ("distinction", "Prior-art distinction"),
-            ("baseline", "Baseline"),
-            ("data", "Data plan"),
-            ("metrics", "Metrics"),
-            ("experiment", "Experiment"),
-            ("resources", "Resources"),
-            ("success", "Success criterion"),
-            ("failure", "Failure condition"),
-        ):
-            yield "p", f"{label} · {item[field]}", ""
-        yield "p", f"Prior-art status · {item['status'].replace('_', ' ')} {refs(item['evidence'])}", ""
-        for key in item["related"]:
-            yield "p", works[key]["title"], works[key]["url"]
     yield "h", "Search scope and limitations", ""
     for issue in report["limitations"] + review.get("unresolved", []):
         yield "p", issue, ""

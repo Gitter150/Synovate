@@ -1,9 +1,13 @@
 from .domain import (
     Analysis,
     AssertionVerification,
+    CandidateProposals,
     ComparisonVerification,
     CounterevidenceAudit,
     DefectCheck,
+    MaterialChallenge,
+    NoveltyDirections,
+    PanelAssessment,
     Plan,
     Proposal,
     Review,
@@ -23,7 +27,7 @@ The team has eight weeks. No real room availability data is available.
 class DemoModels:
     """A scripted, explicit demonstration of the evaluation flow."""
 
-    def direct(self, run, operation, schema, task, medium, content):
+    def direct(self, run, operation, schema, task, medium, content, *, locator_limit=None):
         assert schema is Proposal
         return dict(
             title="Priority-aware campus room booking",
@@ -51,11 +55,23 @@ class DemoModels:
 
     def reason(self, run, operation, schema, task, records, **kwargs):
         claim = f"{run}:S1"
+        if schema is CandidateProposals:
+            return {"candidates": []}
+        if schema is PanelAssessment:
+            review = self.reason(run, operation, Review, task, records)
+            return {**{key: review[key] for key in ("originality", "engineering", "education", "candidates", "unresolved")},
+                    "judgments": self.reason(run, operation, RubricVerification, task, records),
+                    "contribution_basis": "educational", "material_comparisons": []}
+        if schema is MaterialChallenge:
+            details = self.reason(run, operation, DefectCheck, task, records)
+            return {"findings": [{"concern_id": row["concern_id"], "criterion": row["criterion"],
+                "decision": "confirmed", "reason": row["reason"], "synopsis_evidence": row["synopsis_evidence"],
+                "defect": row} for row in details["defects"]]}
         if schema is Plan:
             return {
                 "queries": [
-                    {"source": "crossref", "terms": "priority aging starvation scheduling"},
-                    {"source": "github", "terms": "room booking priority scheduler"},
+                    {"source": "crossref", "terms": "priority aging starvation scheduling", "evidence": claim},
+                    {"source": "github", "terms": "room booking priority scheduler", "evidence": claim},
                 ]
             }
         if schema is Analysis:
@@ -69,6 +85,12 @@ class DemoModels:
                         reason="The synthetic source discusses aging as a scheduling mechanism.",
                         evidence=[evidence["id"]],
                         uncertainty=["Room booking is a different setting."],
+                        shared_feature={"feature": "Queue aging", "synopsis_evidence": claim,
+                            "synopsis_quote": "The priority rule favors teaching sessions while aging older requests.",
+                            "source_evidence": evidence["id"],
+                            "source_quote": "Aging can reduce starvation." if "Aging can reduce starvation." in evidence["passage"]
+                                            else "Queue aging favors requests that wait longer"},
+                        documented_contrast=None,
                     )
                 ],
                 gaps=["The workload omits real demand."],
@@ -77,28 +99,33 @@ class DemoModels:
             )
         if schema is Review:
             return dict(
-                verdict="needs_revision",
                 reason="The proposed comparison is viable. Define workload assumptions and a fairness target.",
                 originality="The project uses an established scheduling mechanism.",
                 engineering="The proposal applies queue aging to room assignment.",
                 education="The baseline comparison is a suitable systems exercise.",
-                judgments=[
-                    dict(
-                        criterion=key,
+                judgments={
+                    key: dict(
                         assessment="revision" if key == "evaluation" else "sound",
                         reason="Define workload assumptions and a fairness target."
                         if key == "evaluation"
                         else "The proposal documents a bounded scheduling design.",
                         evidence=[claim],
                         assumptions=[],
+                        observed_anchor=(
+                            "The priority rule favors teaching sessions while aging older requests."
+                            if key == "evaluation" else None
+                        ),
                     )
                     for key in ("problem", "contribution", "technical", "feasibility", "evaluation")
-                ],
+                },
                 candidates=[],
                 unresolved=["Synthetic workloads limit real-world conclusions."],
             )
         if schema in (RubricVerification, DefectCheck):
-            judgments = self.reason(run, operation, Review, task, records)["judgments"]
+            judgments = [
+                {**item, "criterion": key}
+                for key, item in self.reason(run, operation, Review, task, records)["judgments"].items()
+            ]
             for item in judgments:
                 revision = item.pop("assessment") == "revision"
                 item.update(viable=not revision, defect=None, synopsis_evidence=item["evidence"], evidence=[])
@@ -130,20 +157,53 @@ class DemoModels:
                         **row, **detail,
                         "anchor_type": "quotation", "anchor": defect["quotation"],
                     })
+                    if schema is DefectCheck:
+                        defects[-1]["concern_id"] = next(row["id"] for row in records["concerns"]
+                                                         if row["criterion"] == item["criterion"])
                 else:
                     sound.append(row)
+            if schema is RubricVerification:
+                outcomes = {
+                    row["criterion"]: {
+                        "status": "sound", "reason": row["reason"],
+                        "synopsis_evidence": row["synopsis_evidence"],
+                    }
+                    for row in sound
+                }
+                outcomes.update({
+                    row["criterion"]: {
+                        "status": "defect", "reason": row["reason"], "synopsis_evidence": row["synopsis_evidence"],
+                        "defect": {key: row[key] for key in ("anchor_type", "anchor", "consequence")},
+                    }
+                    for row in defects
+                })
+                return outcomes
             return {"sound": sound, "defects": defects}
         if schema is CounterevidenceAudit:
             return {"findings": [
-                {"criterion": key, "decision": "material_gap", "reason": "The fairness target is still missing.",
+                {"criterion": row["criterion"], "concern_id": row["id"],
+                 "decision": "confirmed", "reason": "The fairness target is still missing.",
                  "synopsis_evidence": [f"{run}:T4"]}
-                for key in records["issues"]
+                for row in records["concerns"]
             ]}
+        if schema is NoveltyDirections:
+            return {"ideas": [{
+                "mechanism": "Replay bursty and evenly spaced demand with the same room capacity.",
+                "experiment": "Compare queue aging with FIFO under each demand pattern using wait time and rejection rates.",
+                "synopsis_evidence": f"{run}:T4",
+                "synopsis_quote": "The experiment measures wait time and the share of rejected bookings.",
+                "sources": [records["evidence"][0]["id"]],
+            }]}
         if schema is ComparisonVerification:
             return {"comparisons": [
                 {"assertion": item["id"], "relationship": "partial_overlap",
                  "reason": "The synthetic source discusses aging as a scheduling mechanism.",
-                 "evidence": item["primary_evidence"]}
+                 "evidence": item["primary_evidence"], "shared_feature": {
+                    "feature": "Queue aging", "synopsis_evidence": claim,
+                    "synopsis_quote": "The priority rule favors teaching sessions while aging older requests.",
+                    "source_evidence": item["primary_evidence"][0],
+                    "source_quote": "Aging can reduce starvation." if "Aging can reduce starvation." in
+                        records["evidence"][0]["passage"] else "Queue aging favors requests that wait longer"}}
                 for item in records["assertions"]
             ]}
         if schema is AssertionVerification:

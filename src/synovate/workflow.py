@@ -12,36 +12,47 @@ from langsmith import tracing_context
 from .assessment import (
     RUBRIC,
     adjudicate,
+    anchor_confirmations,
     apply_comparison_checks,
     challenge_judgments,
     challenged_findings,
     checks,
     comparison_inputs,
+    concern_records,
     final_judgments,
+    ground_analysis,
+    record_unresolved_concerns,
     recover_comparison_sources,
     resolve_judgments,
+    rubric_judgments,
 )
 from .config import VERSION, Blocked
 from .demo import DemoModels, DemoResearch
 from .domain import (
     Analysis,
     AssertionVerification,
-    ComparisonVerification,
-    CounterevidenceAudit,
-    DefectCheck,
+    CandidateProposals,
+    MaterialChallenge,
+    PanelAssessment,
     Plan,
     Proposal,
-    Review,
-    RubricVerification,
-    VisualCheck,
+    ReadingShortlist,
 )
-from .evidence import evidence_packet
-from .gateway import ACTIVE_LIMIT, AssessmentReserve
-from .intake import pdf_text_index, prepare, proposal_evidence, synopsis_text_evidence
+from .evidence import evidence_packet, record_batches
+from .intake import (
+    EVALUATOR_HEADING,
+    EVALUATOR_MESSAGE,
+    pdf_citation_links,
+    pdf_text_index,
+    prepare,
+    proposal_evidence,
+    synopsis_text_evidence,
+)
 from .models import INTAKE, Models
-from .reader import read_paper, render_original_page, work_evidence
+from .planning import compile_plan, planning_context
+from .reader import confirm_observations, read_paper, read_pdf, render_original_page, work_evidence
 from .reporting import read_artifact, render, write_manifest
-from .research import REPO_LINK, Research, fuse
+from .research import REPO_LINK, Research, fuse, public_citation_queries
 from .storage import atomic, digest, fingerprint
 from .transport import Transport
 
@@ -130,8 +141,6 @@ class Evaluation:
     def node(self, name):
         def call(state):
             self.store.boundary(self.run)
-            if self.store.get(self.run)["active_seconds"] >= ACTIVE_LIMIT:
-                raise Blocked("The evaluation reached its active runtime limit.")
             self.store.stage(self.run, name)
             start = time.monotonic()
             try:
@@ -160,52 +169,67 @@ class Evaluation:
         active = self.store.settings.snapshot()
         if any(
             config.get(field) != active[field]
-            for field in ("gemini", "router", "provider", "limits", "research_mode")
+            for field in ("gemini", "router", "provider", "research_mode")
         ):
             raise Blocked(
-                "The configured routes or caps differ from this submission. Restore them or submit a new run.",
+                "The configured routes differ from this submission. Restore them or submit a new run.",
                 "needs_input",
             )
         medium, content, locators = prepare(self.store, self.row)
-        result = self.models.direct(self.run, "model:intake:v1", Proposal, INTAKE, medium, content)
         page_text = pdf_text_index(content) if medium == "pdf" else {}
+        original_text = "\n".join(page_text.values() if medium == "pdf" else locators)
+        if EVALUATOR_HEADING.search(original_text):
+            raise Blocked(EVALUATOR_MESSAGE, "needs_input")
+        result = self.models.direct(
+            self.run, "model:intake:v1", Proposal, INTAKE, medium, content, locator_limit=len(locators),
+        )
         evidence = proposal_evidence(result, medium, locators, self.run, page_text)
         if medium == "pdf":
             atomic(self.store.directory(self.run).parent.parent / "synopsis.pdf", content)
             manifest = [{**page, "status": "interpreted", "batch": 1} for page in locators]
-            seed_text = " ".join(page_text.values())
+            seed_text = " ".join([*pdf_citation_links(content), *page_text.values()])
         else:
             manifest = [{"lines": len(locators), "status": "interpreted"}]
             seed_text = content
-        repos = list(dict.fromkeys(REPO_LINK.findall(seed_text)))[:2]
+        repos = list(dict.fromkeys(REPO_LINK.findall(seed_text)))
         self.save(
             "proposal",
-            {"content": result, "evidence": evidence, "manifest": manifest, "repository_seeds": repos},
+            {"content": result, "evidence": evidence, "manifest": manifest, "repository_seeds": repos,
+             "citation_queries": public_citation_queries(seed_text)},
         )
 
     def plan(self, state):
+        if self.get("plan") is not None:
+            return
         proposal = self.get("proposal")
+        context = planning_context(proposal)
+        available = {"arxiv", "crossref", "github"}
+        if self.row["demo"] or self.store.settings.credentials("openalex"):
+            available.update(("openalex", "semantic"))
+        if self.row["demo"] or self.store.settings.get("SEMANTIC_SCHOLAR_API_KEY"):
+            available.add("scholar")
         task = (
             "Plan complementary searches for the problem, mechanism, contribution and adjacent terminology. "
-            "Use openalex keyword and semantic descriptions, Semantic Scholar lexical terms, arXiv where relevant, "
-            "Crossref bibliographic terms, and short GitHub repository terms. Include GitHub and at least two "
-            "paper sources. Use public technical terms only; omit names, private identifiers and copied prose. "
-            "Use no more than eight queries. Keep each query under 250 characters. "
-            "Include named public works as seed searches if relevant."
+            "Choose GitHub and at least two available paper platforms. OpenAlex keyword and semantic are one platform. "
+            "Give an evidence ID for the claim that motivated each query, or overview for the overall topic. "
+            "Use short public technical terms only. Omit names, identifiers, URLs and copied synopsis prose. "
+            "Use at most eight queries and keep each under 250 characters. "
+            "Use tentative visual and model observations as leads only, including technical labels from diagrams."
         )
-        planning_context = {
-            "title": proposal["content"]["title"],
-            "summary": proposal["content"]["summary"],
-            "claims": [claim["text"] for claim in proposal["content"]["claims"]],
-            "repository_seeds": proposal.get("repository_seeds", []),
-        }
-        queries = self.models.reason(self.run, "model:plan:v1", Plan, task, planning_context)["queries"]
-        chosen = queries[:6]
-        terms = queries[0]["terms"]
-        if not any(query["source"] == "github" for query in chosen):
-            chosen.append({"source": "github", "terms": terms})
-        if all(query["source"] == "github" for query in chosen):
-            chosen.append({"source": "crossref", "terms": terms})
+        queries = []
+        limitation = None
+        try:
+            queries = self.models.reason(
+                self.run, "model:plan:v2", Plan, task, {**context, "available_sources": sorted(available)}
+            )["queries"]
+        except Blocked as error:
+            if error.status in ("cancelled", "needs_input"):
+                raise
+            limitation = "Model search planning was unavailable. Discovery used bounded synopsis-derived searches. " + str(error)
+        cited = proposal.get("citation_queries", [])
+        chosen = compile_plan(context, queries, cited, available, proposal.get("repository_seeds", []))
+        if limitation:
+            self.save("planning_limit", limitation)
         self.save("plan", chosen)
 
     def all_attempts(self, round_number):
@@ -222,27 +246,38 @@ class Evaluation:
         else:
             queries = self.get(f"refinement:{index}")
         attempts = self.get(f"discovery:{index}", [])
-        if attempts:
-            if not any(a["status"] == "success" for a in self.all_attempts(index)):
-                raise Blocked("Every discovery request failed. Source coverage is insufficient.")
-            return
-        records = [self.research.search(self.run, item["source"], item["terms"]) for item in queries]
-        if index == 0 and not self.row["demo"]:
-            seeds = [
-                work["scholar"] for attempt in records for work in attempt["works"] if work["scholar"]
-            ]
-            if seeds:
-                records.append(self.research.search(self.run, "related", seeds[0]))
-            linked_repos = self.get("proposal")["repository_seeds"][:]
-            for attempt in records:
-                for work in attempt["works"]:
-                    if work["kind"] == "paper":
-                        linked_repos.extend(REPO_LINK.findall(work["text"]))
-            for repo in list(dict.fromkeys(linked_repos))[:2]:
-                records.append(self.research.search(self.run, "github-id", repo))
-        self.save(f"discovery:{index}", list({record["id"]: record for record in records}.values()))
-        if not any(a["status"] == "success" for a in self.all_attempts(index)):
+        retrying = bool(attempts and self.store.retry_cycle(self.run) and
+                        any(row["status"] != "success" for row in attempts) and not self.get(f"works:{index}"))
+        if not attempts or retrying:
+            if not queries:
+                raise Blocked("Discovery did not receive a saved search plan.")
+            records = [self.research.search(self.run, item["source"], item["terms"]) for item in queries]
+            if index == 0 and not self.row["demo"]:
+                seeds = [work["scholar"] for attempt in records for work in attempt["works"] if work["scholar"]]
+                if seeds:
+                    records.append(self.research.search(self.run, "related", seeds[0]))
+                linked_repos = list(self.get("proposal").get("repository_seeds", []))
+                for attempt in records:
+                    for work in attempt["works"]:
+                        if work["kind"] == "paper":
+                            linked_repos.extend(REPO_LINK.findall(work["text"]))
+                for repo in list(dict.fromkeys(linked_repos))[:2]:
+                    if not any(item["source"] == "github-id" and item["terms"] == repo for item in queries):
+                        records.append(self.research.search(self.run, "github-id", repo))
+            if not any(record["works"] for record in records + self.all_attempts(index)):
+                retries = [record["retry_at"] for record in records if record.get("retry_at")]
+                if retries:
+                    raise Blocked("Discovery is waiting for a source to become available.", "waiting_retry", min(retries))
+            snapshot = list({record["id"]: record for record in records}.values())
+            if retrying:
+                self.store.revise_discovery(self.run, f"discovery:{index}", snapshot)
+            else:
+                self.save(f"discovery:{index}", snapshot)
+        history = self.all_attempts(index)
+        if not any(attempt["status"] == "success" for attempt in history):
             raise Blocked("Every discovery request failed. Source coverage is insufficient.")
+        if not any(attempt["works"] for attempt in history):
+            raise Blocked("Discovery returned no related work. Search coverage is insufficient.")
 
     def acquire(self, state):
         index = state["round"]
@@ -250,7 +285,7 @@ class Evaluation:
             return
         attempts = list({a["id"]: a for a in self.all_attempts(index)}.values())
         works, found = fuse(attempts, self.run)
-        repo_count = paper_count = 0
+        prior_sources = {work["id"]: work for work in self.selected(index - 1)} if index else {}
         result = []
         proposal = self.get("proposal")["evidence"]
         questions = [item["text"] for item in proposal if item["kind"] in ("contribution", "method")]
@@ -260,99 +295,222 @@ class Evaluation:
                 item["claim"] for item in previous.get("comparisons", []) if item["relationship"] == "unknown"
             }
             questions = [item["text"] for item in proposal if item["id"] in missing] + questions
-        questions = list(dict.fromkeys(questions))[:6]
+        questions = list(dict.fromkeys(questions))
+        cited_keys = {
+            key for attempt in attempts if attempt.get("source") in ("arxiv-id", "crossref-id")
+            for work in attempt["works"] for key in work["keys"]
+        }
         papers, _ = evidence_packet(
             [dict(id=w["id"], text=w["title"], passage=w["text"]) for w in works if w["kind"] == "paper"],
-            questions, 24_000, max_records=2,
+            questions, 80_000, max_records=4,
+            priority={work["id"] for work in works if cited_keys.intersection(work["keys"])},
         )
         closest = {item["id"] for item in papers}
+        repositories, _ = evidence_packet(
+            [dict(id=w["id"], text=w["title"], passage=w["text"]) for w in works if w["kind"] == "repo"],
+            questions, 40_000, max_records=2,
+        )
+        repository_ids = {item["id"] for item in repositories}
+        if not self.row["demo"] and questions:
+            try:
+                screening = self.models.reason(
+                    self.run, f"model:screen:v2:{index}", ReadingShortlist,
+                    "Select up to four papers and up to two repositories most likely to resolve the synopsis contribution claims. "
+                    "Prioritize mechanisms and plausible competing approaches over title similarity. "
+                    "References cited by the proposal are leads, not automatically the closest work. "
+                    "Include a plausible alternate-terminology candidate when available. For each selected work "
+                    "cite the claims it can test and explain the selection. Exclude generic link collections and "
+                    "unrelated repositories. A public repository is not relevant merely because it contains a keyword. "
+                    "Use only supplied IDs.",
+                    {"proposal": self.get("proposal")["evidence"], "works": [
+                        {**source_summary(w), "abstract_or_description": w["text"]} for w in works
+                    ]},
+                )
+                eligible = {w["id"]: w["kind"] for w in works}
+                claims = {row["id"] for row in proposal}
+                chosen = [item for item in screening["selected"] if item["work"] in eligible
+                          and set(item["claims"]) <= claims]
+                if chosen or not screening["selected"]:
+                    closest = set(list(dict.fromkeys(item["work"] for item in chosen
+                                                     if eligible[item["work"]] == "paper"))[:4])
+                    repository_ids = set(list(dict.fromkeys(item["work"] for item in chosen
+                                                            if eligible[item["work"]] == "repo"))[:2])
+                    self.save(f"screening:{index}", [item for item in chosen
+                              if item["work"] in closest | repository_ids])
+            except Blocked as error:
+                if error.status == "cancelled":
+                    raise
+                self.save(f"screening_limit:{index}", str(error))
         for work in works:
             self.store.boundary(self.run)
-            if work["kind"] == "repo" and repo_count < 3:
+            prior = prior_sources.get(work["id"], {})
+            if work["kind"] == "repo" and prior.get("readme"):
+                # Keep the already inspected commit stable throughout this evaluation.
+                work = {**prior, **work, "version": prior["version"]}
+            elif (prior.get("reading") and any(p["status"] == "oriented" for p in prior["reading"].get("pages", []))
+                  and all(work.get(key, "") == prior.get(key, "")
+                          for key in ("url", "pdf", "version", "doi", "archive"))):
+                work = {**prior, **work}
+            if work["id"] in repository_ids and not work.get("readme"):
                 work = self.research.readme(self.run, work)
-                if repo_count == 0 and work.get("readme") and not self.row["demo"]:
+                if work.get("readme") and not self.row["demo"]:
                     terms = [attempt["terms"] for attempt in attempts if attempt["source"] == "github"]
                     work = self.research.inspect_repository(self.run, work, terms)
-                repo_count += 1
-            if work["id"] in closest and paper_count < 2:
+            if work["id"] in closest and not work.get("reading"):
                 reading = read_paper(
                     self.run, work, self.research, self.models, self.store, questions
                 )
                 work = {**work, "reading": reading}
-                paper_count += 1
-            result.append(work)
+            result.append({**work, "comparison_selected": work["id"] in closest or bool(work.get("readme"))})
         self.save(f"works:{index}", {"selected": result, "found": found})
 
     def compare(self, state):
         index = state["round"]
+        if self.get(f"analysis:{index}") is not None:
+            return
         current = self.get(f"works:{index}")
         proposal = self.get("proposal")
-        evidence = work_evidence(current["selected"])
-        if not evidence:
-            raise Blocked("Searches yielded no usable related-work evidence.")
+        synopsis = self.synopsis_context(proposal)
+        claims = proposal["evidence"]
+        works = [w for w in current["selected"] if w.get("comparison_selected", True)]
+        if not works and not any("comparison_selected" in work for work in current["selected"]):
+            works = current["selected"]
+        comparisons, candidates, follow_up = [], [], []
+        unchanged = set()
         if index:
-            earlier = self.get(f"works:{index - 1}")["selected"]
-            early_keys = {key for work in earlier for key in work["keys"]}
-            earlier_passages = {
-                (e["work"], e["access"], e["locator"], e["passage"]) for e in work_evidence(earlier)
-            }
-            current_passages = {(e["work"], e["access"], e["locator"], e["passage"]) for e in evidence}
-            if {
-                key for work in current["selected"] for key in work["keys"]
-            } <= early_keys and current_passages <= earlier_passages:
-                previous = self.get(f"analysis:{index - 1}")
-                # Reuse the exact preceding evidence set to retain referenced records.
-                self.save(
-                    f"effective_works:{index}",
-                    self.get(
-                        f"effective_works:{index - 1}",
-                        {"selected": earlier, "found": self.get(f"works:{index - 1}")["found"]},
-                    ),
+            previous = {work["id"]: work for work in self.selected(index - 1)}
+            unchanged = {work["id"] for work in current["selected"] if work["id"] in previous
+                         and work_evidence([work]) == work_evidence([previous[work["id"]]])
+                         and self.coverage([work]) == self.coverage([previous[work["id"]]])}
+            comparisons.extend(row for row in self.get(f"analysis:{index - 1}")["comparisons"]
+                               if row["work"] in unchanged)
+        for work in works:
+            if work["id"] in unchanged:
+                continue
+            evidence = work_evidence([work])
+            for batch, packet in enumerate(record_batches(evidence)):
+                task = (
+                    "Compare every material synopsis contribution with this work, separating problem, mechanism, "
+                    "inputs, outputs, assumptions, deployment and evaluation. Return a row for each relevant "
+                    "contribution that this work actually addresses, including unknown when its material relation "
+                    "is unresolved. Omit unrelated constraints rather than filling an all-to-all matrix. "
+                    "Compare the documented feature, not whether the paper describes this particular proposal. "
+                    "A shared metric or mechanism is partial_overlap even when other settings differ; quote the "
+                    "matching portion on each side. For example, two documents explicitly using calibration-only "
+                    "thresholds share that feature even if their datasets and calibration fractions differ. "
+                    "A documented contrast likewise compares two affirmative descriptions, without requiring "
+                    "either document to mention the other. Reserve overlap for the whole claimed contribution. "
+                    "Use affirmative source evidence with surrounding qualifications. No absence or novelty claim "
+                    "from unread pages. Include exact claim/work/source IDs. Confirmed visual relations and verified "
+                    "transcriptions are eligible evidence. Ignore unconfirmed observations. "
+                    "For a resolved relationship supply shared_feature or documented_contrast with exact quotations "
+                    "and evidence IDs from both documents. For a confirmed visual relation cite its ID and leave "
+                    "that side's quotation empty. Without two-sided evidence use unknown. "
+                    "Both proof fields must appear; at least one must contain the quoted pair for a resolved "
+                    "relationship. Set the unused field to null. Do not omit proof for an obvious shared feature. "
+                    "The synopsis quotation must occur in that comparison claim's own passage, not just elsewhere "
+                    "in the synopsis. Use a separate row with the correct claim ID for a different commitment. "
+                    "Return no candidate changes yet. Request follow-up searches only for material unresolved issues."
+                    " If a material claim needs deeper interpretation of a specific paper page, give its exact "
+                    "claim ID, document (paper or supplement), original page and question in reading_requests. "
+                    "Otherwise return an empty list."
                 )
-                self.save(f"analysis:{index}", {**previous, "follow_up": []})
-                return
-        task = (
-            "Compare each contribution's problem, mechanism, data, deployment and evaluation against the "
-            "closest sources. Copy one exact proposal ID into claim and one exact work ID into work. "
-            "Put only related-work passage IDs into evidence. Prefer unknown when coverage "
-            "is shallow, and never claim absence from partial sources. Put grounded limitations in the "
-            "corresponding comparisons and leave the gaps list empty. "
-            "Return at most eight comparisons and two candidate changes with feasibility and experiments. "
-            "Keep explanations short. For each candidate "
-            "supply two distinct public search queries challenging its mechanism, with synonyms. Suggest "
-            "follow-up queries only for material unresolved comparisons and only when different from previous terms."
-        )
-        packet, coverage = self.packet(
-            f"compare:{index}", evidence, [item["text"] for item in proposal["evidence"]], 13_000, 20
-        )
-        try:
-            result = self.models.reason(
-                self.run,
-                f"model:compare:v1:{index}",
-                Analysis,
-                task,
-                {
-                    "proposal": proposal["evidence"],
-                    "unknowns": proposal["content"]["unknowns"],
-                    "evidence": packet,
-                    "source_coverage": coverage,
-                    "works": [source_summary(w) for w in current["selected"]],
-                    "prior_queries": [a["terms"] for a in self.all_attempts(index)],
-                },
-            )
-        except AssessmentReserve:
-            if not index:
-                raise
-            previous = self.get(f"analysis:{index - 1}")
-            self.save(f"effective_works:{index}", self.get(f"works:{index - 1}"))
-            self.save("refinement_limit", "Optional comparison refinement stopped at the assessment reserve.")
-            result = {**previous, "follow_up": []}
-        self.save(f"analysis:{index}", result)
+                try:
+                    result = self.models.reason(
+                        self.run, f"model:compare:v5:{index}:{work['id']}:{batch}", Analysis, task,
+                        {"proposal": claims, "synopsis_text": synopsis,
+                         "unknowns": proposal["content"]["unknowns"], "works": [source_summary(work)],
+                         "evidence": packet, "source_coverage": self.coverage([work]),
+                         "prior_queries": [row["terms"] for row in self.all_attempts(index)]},
+                    )
+                except Blocked as error:
+                    if error.status == "cancelled" or index == 0:
+                        raise
+                    self.save("refinement_limit", str(error))
+                    self.save(f"effective_works:{index}", self.get(f"works:{index - 1}"))
+                    self.save(f"analysis:{index}", {**self.get(f"analysis:{index - 1}"), "follow_up": []})
+                    return
+                requests = [row for row in result.get("reading_requests", []) if row["claim"] in
+                            {claim["id"] for claim in claims}]
+                if requests and work.get("reading", {}).get("url"):
+                    reading = work["reading"]
+                    added = []
+                    for document in ("paper", "supplement"):
+                        units = [row for row in requests if row.get("document", "paper") == document]
+                        source = reading if document == "paper" else reading.get("supplement", {})
+                        if not units or not source.get("url"):
+                            continue
+                        numbers = {n for row in units for n in range(max(1, row["page"] - 1),
+                                   min(source.get("page_count", 0), row["page"] + 1) + 1)}
+                        detailed = read_pdf(self.run, source["url"], self.research, self.models, self.store,
+                                            [row["question"] for row in units], selected_pages=numbers)
+                        extracted = detailed.get("observations", [])
+                        if (source.get("sha256") and detailed.get("sha256")
+                                and detailed["sha256"] != source["sha256"]):
+                            extracted = []
+                            detailed["unresolved_questions"] = [
+                                "The document version changed; new passages cannot be combined with the saved version."]
+                        added.extend(extracted)
+                        updated = {**source, "observations": source["observations"] + extracted,
+                            "targeted_reviews": source.get("targeted_reviews", []) + [{
+                                "questions": units, "pages": sorted(numbers),
+                                "unresolved": detailed.get("unresolved_questions", []) + (
+                                    [detailed["unread_reason"]] if detailed.get("unread_reason") else [])}]}
+                        reading = updated if document == "paper" else {**reading, "supplement": updated}
+                    work = {**work, "reading": reading}
+                    for position, item in enumerate(current["selected"]):
+                        if item["id"] == work["id"]:
+                            current["selected"][position] = work
+                    if added:
+                        packet = work_evidence([work])
+                        result = self.models.reason(
+                            self.run, f"model:compare-focused:v2:{index}:{work['id']}:{batch}", Analysis,
+                            task + " This includes the requested targeted rereading. Resolve what it establishes; "
+                            "leave any remaining material question unknown. No further reading round is available.",
+                            {"proposal": claims, "synopsis_text": synopsis, "works": [source_summary(work)],
+                             "evidence": packet, "source_coverage": self.coverage([work])})
+                    else:
+                        affected = {row["claim"] for row in requests}
+                        for row in result["comparisons"]:
+                            if row["claim"] in affected:
+                                row.update(relationship="unknown", reason="The requested decisive paper evidence could not be resolved.")
+                grounded = ground_analysis(result, claims, [work], packet)
+                comparisons.extend(grounded["comparisons"])
+                candidates.extend(grounded["candidates"])
+                follow_up.extend(grounded["follow_up"])
+        # The matrix records missing comparisons rather than treating silence as agreement.
+        material = [row for row in claims if row["kind"] == "contribution"] or [
+            row for row in claims if row["kind"] == "method"]
+        covered = {row["claim"] for row in comparisons}
+        for claim in material:
+            if claim["id"] not in covered and works:
+                comparisons.append({"claim": claim["id"], "work": works[0]["id"], "relationship": "unknown",
+                    "reason": "This contribution was not resolved by the comparison.", "evidence": [],
+                    "uncertainty": ["Contribution requires source comparison."]})
+        analysis = {"comparisons": comparisons, "candidates": candidates[:3], "gaps": [],
+                    "follow_up": list({(q["source"], q["terms"]): q for q in follow_up}.values())[:3]}
+        self.save(f"analysis:{index}", analysis)
+        if any(w.get("reading", {}).get("targeted_reviews") or
+               w.get("reading", {}).get("supplement", {}).get("targeted_reviews") for w in current["selected"]):
+            self.save(f"effective_works:{index}", current)
 
-    def packet(self, name, records, queries, limit, count=None, priority=()):
-        selected, coverage = evidence_packet(records, queries, limit, max_records=count, priority=priority)
-        self.store.bind_request(self.run, f"evidence:{name}", coverage)
-        return selected, {key: coverage[key] for key in ("available", "complete", "sha256")}
+    @staticmethod
+    def coverage(works):
+        result = {}
+        for work in works:
+            reading = work.get("reading", {})
+            result[work["id"]] = {
+                "page_count": reading.get("page_count"),
+                "inspected_pages": [p["page"] for p in reading.get("pages", []) if p["status"] == "oriented"],
+                "unread_pages": [p["page"] for p in reading.get("pages", []) if p["status"] != "oriented"],
+                "unavailable": reading.get("unread_reason") or work.get("acquisition_error"),
+                "unresolved_questions": reading.get("unresolved_questions", []),
+                "reading_hints": reading.get("reading_hints", []),
+                "supplement": reading.get("supplement", {}).get("unread_reason") or reading.get("supplement_error"),
+                "supplement_status": "available" if reading.get("supplement") else "not_resolved",
+                "access": "paper_reading" if reading else "readme" if work.get("readme") else "abstract_or_metadata",
+            }
+        return result
 
     @staticmethod
     def compact_claims(claims):
@@ -387,7 +545,36 @@ class Evaluation:
 
     def counter(self, state):
         index = state["round"]
-        result = self.get(f"analysis:{index}")
+        self.check_comparisons(index)
+        if self.get("counter_works") is not None:
+            return
+        index = state["round"]
+        result = self.analysis(index)
+        proposal = self.get("proposal")
+        if not self.get("candidate_generation"):
+            sources = work_evidence(self.selected(index))
+            try:
+                generated = self.models.reason(
+                    self.run, "model:candidates:v1", CandidateProposals,
+                    "Propose zero to two useful, feasible changes grounded in the checked comparisons. "
+                    "Separate required repairs from optional research ideas. Do not assert novelty. "
+                    "Each idea must cite synopsis evidence and any source passage it uses, and supply two distinct "
+                    "public counter-search queries for its mechanism, a baseline and a concrete experiment. "
+                    "Return zero ideas for a well-scoped attributed replication unless a specific source-backed "
+                    "limitation motivates a meaningful experiment. Avoid generic extra baselines or tuning work.",
+                    {"proposal": proposal["evidence"], "synopsis_text": self.synopsis_context(proposal),
+                     "comparisons": result["comparisons"], "evidence": sources,
+                     "constraints": self.row["constraints"]},
+                )
+                grounded = ground_analysis({"comparisons": [], "gaps": [], "follow_up": [],
+                    "candidates": generated["candidates"]}, proposal["evidence"], self.selected(index), sources)
+                result = {**result, "candidates": grounded["candidates"]}
+            except Blocked as error:
+                if error.status == "cancelled":
+                    raise
+                self.save("candidate_limit", str(error))
+            self.save("candidate_generation", result)
+        result = self.get("candidate_generation")
         records = []
         expanded = False
         for i, candidate in enumerate(result["candidates"], 1):
@@ -403,15 +590,56 @@ class Evaluation:
                     records.append(self.research.search(self.run, "related", seed, f"counter:{cid}"))
                     expanded = True
         self.save("counter_attempts", list({a["id"]: a for a in records}.values()))
-        works, _ = fuse(records, self.run, limit=5)
+        works, _ = fuse(records, self.run, limit=sum(len(record["works"]) for record in records))
         discovery = self.selected(index)
         keys = {key for work in discovery for key in work["keys"]}
-        new_works = [work for work in works if not keys.intersection(work["keys"])]
+        unseen = [work for work in works if not keys.intersection(work["keys"])]
+        # Give each candidate a place before the global ranking fills the remaining slots.
+        preferred = self.counter_priority(unseen, records)
+        new_works = sorted(unseen, key=lambda work: work["id"] not in preferred)[:5]
+        paper_ids = {work["id"] for work in new_works if work["kind"] == "paper"}
+        if paper_ids and all(candidate.get("mechanism") for candidate in result["candidates"]):
+            try:
+                screening = self.models.reason(
+                    self.run, "model:screen-counter:v1", ReadingShortlist,
+                    "Select papers whose documented mechanisms are relevant prior art for the proposed changes. "
+                    "Use the provided candidate IDs as claim IDs. Exclude obviously unrelated keyword matches; "
+                    "retain plausible borderline matches. Give a concrete relevance reason. Unselected works "
+                    "retain their abstract evidence and cannot establish novelty or implementation equivalence. "
+                    "Do not select a paper for deep reading if its abstract already affirmatively establishes "
+                    "the candidate's shared feature. Select papers where method details are actually needed "
+                    "to resolve a material distinction; do not deep-read merely to reconfirm a stated overlap.",
+                    {"proposal": [{"id": f"{self.run}:R{i}", "text": candidate["mechanism"]}
+                                  for i, candidate in enumerate(result["candidates"], 1)],
+                     "works": [{**source_summary(w), "abstract": w["text"]}
+                               for w in new_works if w["kind"] == "paper"]})
+                paper_ids &= {row["work"] for row in screening["selected"]}
+                self.save("counter_screening", screening)
+            except Blocked as error:
+                if error.status == "cancelled":
+                    raise
+                self.save("counter_screening_limit", str(error))
         for position, work in enumerate(new_works):
             if work["kind"] == "repo":
                 new_works[position] = self.research.readme(self.run, work, counter=True)
-                break
+            elif work["id"] in paper_ids and hasattr(self.research, "resolve_pdf"):
+                questions = [candidate["mechanism"] for candidate in result["candidates"] if candidate.get("mechanism")]
+                new_works[position] = {**work, "reading": read_paper(
+                    self.run, work, self.research, self.models, self.store, questions)}
         self.save("counter_works", new_works)
+
+    @staticmethod
+    def counter_priority(works, attempts):
+        candidates = {}
+        purpose = {row["id"]: row.get("purpose") for row in attempts}
+        for work in works:
+            matched = dict.fromkeys(purpose.get(item["attempt"]) for item in work.get("provenance", []))
+            for candidate in filter(None, matched):
+                candidates.setdefault(candidate, []).append(work["id"])
+        selected = set()
+        for options in sorted(candidates.values(), key=len):
+            selected.add(next((work for work in options if work not in selected), options[0]))
+        return selected
 
     def selected(self, index):
         return self.get(f"effective_works:{index}", self.get(f"works:{index}"))["selected"]
@@ -441,328 +669,253 @@ class Evaluation:
             indexed = pdf_text_index(raw)
         return self.save("synopsis_context", synopsis_text_evidence(self.run, medium, indexed))
 
-    def assess(self, state):
-        index = state["round"]
-        analysis = self.get(f"analysis:{index}")
-        works, evidence = self.inputs(index)
-        proposal = self.get("proposal")
-        attempts = self.get("counter_attempts", [])
-        task = (
-            "Independently assess the five qualitative criteria. Always supply all five, each with "
-            "evidence IDs and explicit assumptions, including a conditional feasibility assessment. "
-            "Use the provided verdict thresholds and treat replication fairly. Distinguish scientific "
-            "originality, engineering differentiation and educational merit. Check the original synopsis text "
-            "and native-document section summaries before saying a detail is missing. An excerpt that omits a "
-            "detail does not establish that the synopsis omits it. Cite synopsis evidence for each material gap. "
-            "Assess the proposed validation plan; measured outcomes are not required for proposal approval. "
-            "Keep nonblocking refinements separate from revision. Require a concrete effect on a core objective, "
-            "validity, or feasibility before rating a criterion as revision or substantial_defect. "
-            "For each candidate, review "
-            "its counter-search terms and closest evidence. Do not certify novelty. Use null if insufficient. "
-            "For each relevant candidate work use prior_art with its work ID, a concrete feature, "
-            "its passage IDs and a relationship. Use unresolved if evidence cannot establish a distinction. "
-            "Use a short explanation for each field. Return criteria exactly once, using the provided IDs. "
-            "Review only provided candidate IDs. In candidate related lists, use work IDs. "
-            "If candidates is empty, return an empty candidates list."
-        )
-        cited = {ref for item in analysis["comparisons"] for ref in item["evidence"]}
-        queries = [item["text"] for item in proposal["evidence"]]
-        source_records, source_coverage = self.packet("rubric:sources", evidence, queries, 9_000, 14, cited)
-        synopsis, synopsis_coverage = self.packet("rubric:synopsis", self.synopsis_context(proposal), queries, 13_500)
-        review = self.models.reason(
-            self.run,
-            "model:rubric:v1",
-            Review,
-            task,
-            {
-                "rubric": RUBRIC,
-                "proposal": {
-                    key: proposal["content"][key]
-                    for key in ("title", "summary", "unknowns", "contradictions")
-                },
-                "claim_evidence": self.compact_claims(proposal["evidence"]),
-                "synopsis_text": synopsis,
-                "coverage": {"synopsis": synopsis_coverage, "sources": source_coverage},
-                "native_section_summaries": [
-                    {**item, "summary": item["summary"][:300]} for item in proposal["content"]["sections"]
-                ],
-                "constraints": self.row["constraints"],
-                "comparisons": [
-                    {**item, "reason": item["reason"][:300]} for item in analysis["comparisons"]
-                ],
-                "candidates": {
-                    f"{self.run}:R{i}": {key: c[key] for key in ("change", "mechanism", "priority")}
-                    for i, c in enumerate(analysis["candidates"], 1)
-                },
-                "counter_search": [
-                    {key: a[key] for key in ("source", "terms", "status", "purpose")} for a in attempts
-                ],
-                "works": [source_summary(w) for w in works],
-                "evidence": source_records,
-            },
-        )
-        self.save("review", review)
+    def analysis(self, index):
+        return self.get("candidate_generation", self.get(f"checked_analysis:{index}", self.get(f"analysis:{index}")))
 
-    def verify(self, state):
-        index = state["round"]
-        analysis, review = self.get(f"analysis:{index}"), self.get("review")
-        works, evidence = self.inputs(index)
+    def prepared_evidence(self, index):
         proposal = self.get("proposal")
-        locators = proposal["evidence"]
         context = self.synopsis_context(proposal)
-        assertions = checks(analysis, review, [*locators, *context], evidence, works, self.run)
-        relevant = {ref for item in [*assertions, *review["judgments"]] for ref in item["evidence"]}
-        relevant.update(item["id"] for item in locators if item["access"] == "visual_observation")
-        if not context:
-            relevant.update(item["id"] for item in locators)
-        queries = [item["text"] for item in assertions] + [item["reason"] for item in review["judgments"]]
-        context, synopsis_coverage = self.packet("verify:synopsis", context, queries, 13_500, priority=relevant)
-        visual_review, unconfirmed = self.review_visuals(locators, relevant)
-        proposal_records = self.compact_claims([
-            item for item in locators if item["id"] in relevant or item["access"] == "verified_passage"
-        ])
-        source_records, source_coverage = self.packet("verify:sources", evidence, queries, 11_000, 20, relevant)
-        counter_records, counter_coverage = self.packet(
-            "verify:counter",
-            [e for e in evidence if e["work"] in {work["id"] for work in self.get("counter_works", [])}],
-            queries, 4_500, 5, relevant,
-        )
-        proposal_ids = {item["id"] for item in [*proposal_records, *context]} - unconfirmed
-        evidence_ids = proposal_ids | {item["id"] for item in [*source_records, *counter_records]}
-        complete_coverage = synopsis_coverage["complete"] and (
-            self.row["extension"] in ("txt", "md")
-            or {item["locator"] for item in context} == {item["page"] for item in proposal["manifest"]}
-        )
-        task = (
-            "Independently rate all five rubric criteria using the original synopsis and the supplied evidence. "
-            "Provisional findings are hypotheses to check against the evidence. Assign your own ratings and citations. "
-            "Put confirmed sound criteria in sound, and actual material defects in defects. "
-            "Every resolved criterion needs at least one original synopsis ID in synopsis_evidence. "
-            "Leave unresolved criteria out of both arrays. Judge proposal readiness. "
-            "Completed results, pilot data, exhaustive feature matrices and final tuning or tolerance values "
-            "are optional if the proposal explains how it will establish or freeze them as applicable. "
-            "Worked examples can demonstrate a teaching tool's explanatory value without a learner trial. "
-            "A bounded, attributed replication or integration can meet the contribution criterion without novel results. "
-            "Use anchor_type=quotation for a stated defect, or visual for a confirmed visual record ID. "
-            "Use anchor_type=omission only for a required detail missing from a completely covered synopsis; "
-            "quote the original commitment that requires the missing detail. Give the concrete consequence. "
-            "An optional improvement without a material consequence is compatible with a sound assessment. "
-            "Check all supplied original synopsis text and native-document sections for counterevidence, "
-            "even when they are not cited. If a claim says a detail is absent and the original text specifies it, "
-            "mark the claim unsupported. If coverage is incomplete, mark omission claims uncertain. "
-            "A planned evaluation does not need completed measurements. Flag claims that exceed access scope. "
-            "Metadata cannot establish methodology. Return at most one concise entry per rubric criterion."
-        )
-        inputs = {
-            "evidence": source_records, "counter_evidence": counter_records, "proposal": proposal_records,
-            "synopsis_text": context, "visual_review": visual_review, "unconfirmed_proposal_ids": sorted(unconfirmed),
-        }
-        rubric = self.models.reason(
-            self.run, "model:verify:rubric:v3", RubricVerification, task,
-            {
-                **inputs,
-                "rubric": RUBRIC,
-                "provisional_judgments": [
-                    {key: item[key] for key in ("criterion", "reason", "evidence")}
-                    for item in review["judgments"]
-                ],
-                "coverage": {"synopsis": synopsis_coverage, "sources": source_coverage, "counter": counter_coverage},
-                "complete_synopsis_coverage": complete_coverage,
-                "native_section_summaries": [
-                    {**item, "summary": item["summary"][:300]} for item in proposal["content"]["sections"]
-                ],
-                "contradictions": proposal["content"]["contradictions"],
-            },
-        )
-        passages = {
-            item["id"]: " ".join(item["passage"].split())
-            for item in [*locators, *context] if item["id"] in proposal_ids
-        }
-        for record in visual_review.get("records", []):
+        locators = proposal["evidence"]
+        relevant = {row["id"] for row in locators}
+        cached = self.get("synopsis_grounding")
+        if cached is None:
+            proof, unconfirmed = self.review_visuals(locators, relevant)
+            cached = self.save("synopsis_grounding", {"proof": proof, "unconfirmed": sorted(unconfirmed)})
+        proof = cached["proof"]
+        unconfirmed = set(cached["unconfirmed"])
+        unconfirmed.update(row["id"] for row in locators if row["medium"] == "text" and row["access"] == "model_observation")
+        synopsis_ids = {row["id"] for row in [*locators, *context]} - unconfirmed
+        passages = {row["id"]: row["passage"] for row in [*locators, *context] if row["id"] in synopsis_ids}
+        for record in proof.get("records", []):
             if record["grounding"] == "verified_transcription":
                 passages[record["id"]] = record["transcription"]
-        visual_ids = {record["id"] for record in visual_review.get("records", [])}
-        judgments = final_judgments(
-            self.run, list(challenge_judgments(rubric)), passages, evidence_ids, {work["id"] for work in works},
-            visuals=visual_ids, complete_coverage=complete_coverage,
-        )
-        issues = challenged_findings(review, judgments, proposal_ids)
-        resolved = []
-        defect_issue = None
-        if issues:
-            audited = set()
-            try:
-                outcome = self.models.reason(
-                    self.run, "model:confirm-defects:v7", DefectCheck,
-                    "Resolve the listed criteria independently. Put clearly sound criteria in sound. Put proven material "
-                    "defects in defects, with exact synopsis text or an ID from confirmed visual records as anchor. "
-                    "Cite original synopsis IDs. For each defect state the actual consequence, a concrete repair, "
-                    "the original core commitment, its evidence ID, and which part of it the repair preserves or changes. "
-                    "Judge materiality before repair impact. Use breaks_commitment only if the plan cannot meet "
-                    "a stated substantive commitment, and overstates_claim only for a claim the synopsis explicitly makes. "
-                    "An attributed replication or integration needs no scientific novelty. Adding a metric is optional "
-                    "when the planned metrics already support the stated comparison. For optional_improvement, "
-                    "cite the existing commitment and explain in core_effect how the submitted plan already meets it. "
-                    "Classify repair_impact by the minimum sufficient change. Use narrow_claim for fixing an "
-                    "overstated description or novelty claim when the actual deliverable can still be built as proposed. "
-                    "Use adjust_existing_design for a protocol or implementation correction that keeps the central mechanism. "
-                    "Use replace_central_mechanism when the proposed mechanism cannot meet the objective and the "
-                    "repair must substitute a different one, even if the goal survives or the old mechanism remains a baseline. "
-                    "Use replace_core_objective when the project must abandon a substantive objective. For either replacement, "
-                    "quote the original central commitment exactly from central_evidence, or cite its confirmed visual record. "
-                    "Separately record reference_answer_use when the concern is about using target answers or "
-                    "ground truth. Classify how the submitted design uses them. Use operational_output only "
-                    "when the deployed output rule needs the target answer for the new instance it must process "
-                    "and no answer-free rule is already specified. Quote both the answer dependency and the "
-                    "intended operational use verbatim, with evidence IDs. Using labels to tune a threshold "
-                    "or score a prediction is calibration_or_evaluation. A declared privileged replay or oracle "
-                    "without a deployment claim is offline_baseline. Omit this field for other concerns. "
-                    "Use anchor_type=omission only for a required detail missing from a completely covered synopsis; "
-                    "quote the original commitment that requires it. Leave unresolved criteria "
-                    "out of both arrays. Keep each field brief.",
-                    {
-                        **inputs, "issues": issues, "complete_synopsis_coverage": complete_coverage,
-                        "constraints": self.row["constraints"],
-                    },
-                )
-            except Blocked as error:
-                if error.status in ("cancelled", "waiting_retry", "needs_input"):
-                    raise
-                defect_issue = str(error)
-                outcome = {"sound": [], "defects": []}
-            if corrections := [
-                row for row in outcome["defects"]
-                if row["repair_impact"] in ("adjust_existing_design", "narrow_claim")
-            ]:
-                audited = {row["criterion"] for row in corrections}
-                try:
-                    audit = self.models.reason(
-                        self.run, "model:confirm-defects:counterevidence:v2", CounterevidenceAudit,
-                        "Audit these proposed revision findings against the entire original synopsis. "
-                        "Look specifically for existing commitments that already perform the required function, "
-                        "including equivalent measures under different names and controls described elsewhere. "
-                        "Distinguish a counterexample to the criticism from a design that merely mentions the topic. "
-                        "Honor the submitted evaluation objective and scope. A study need not reproduce a particular "
-                        "result from related work or add its exact metrics to compare the planned measures. "
-                        "Preserve real methodological defects such as tuning on the data used to report performance. "
-                        "Return exactly one finding per listed criterion. Use addressed if all material concerns "
-                        "for that criterion are answered by the current plan. Use material_gap if any survives, "
-                        "and uncertain if the evidence does not settle the question. Cite synopsis evidence.",
-                        {**inputs, "issues": {key: issues[key] for key in audited if key in issues},
-                         "draft": corrections, "rubric": RUBRIC},
-                    )
-                    addressed = {
-                        row["criterion"]: row for row in audit["findings"]
-                        if row["criterion"] in audited and row["decision"] == "addressed"
-                        and row["synopsis_evidence"] and set(row["synopsis_evidence"]) <= proposal_ids
-                        and all(other["decision"] == "addressed" for other in audit["findings"]
-                                if other["criterion"] == row["criterion"])
-                    }
-                    outcome = {
-                        "sound": [row for row in outcome["sound"] if row["criterion"] not in addressed]
-                        + [{key: row[key] for key in ("criterion", "reason", "synopsis_evidence")}
-                           for row in addressed.values()],
-                        "defects": [row for row in outcome["defects"]
-                                    if row["criterion"] not in addressed or row not in corrections],
-                    }
-                except Blocked as error:
-                    if error.status in ("cancelled", "waiting_retry", "needs_input"):
-                        raise
-                    defect_issue = str(error)
-            resolved = final_judgments(
-                self.run, list(challenge_judgments(outcome, combine_sound=bool(audited), synopsis_ids=proposal_ids)),
-                passages, evidence_ids, {work["id"] for work in works},
-                visuals=visual_ids, complete_coverage=complete_coverage,
-            )
-        final = resolve_judgments(judgments, resolved, issues, require_repair=True)
-        self.save("defect_ledger", {"issues": issues, "decisions": final, "issue": defect_issue})
-        self.save("visual_grounding", visual_review)
-        verification = {"findings": [], "qualified_inferences": [], "judgments": final}
-        assertion_issue = None
-        comparisons = [item for item in assertions if item["type"] == "comparison"]
-        recover_comparison_sources(comparisons, evidence, proposal_records)
-        comparison_refs = {ref for item in comparisons for ref in item["evidence"]}
-        comparison_sources, _ = self.packet(
-            "verify:comparisons", [row for row in evidence if row["id"] in comparison_refs],
-            [row["text"] for row in proposal_records], 13_000,
-            priority={ref for item in comparisons for ref in item["primary_evidence"]},
-        )
-        sources_by_id = {row["id"]: row for row in comparison_sources}
-        eligible = comparison_inputs(comparisons, proposal_ids, sources_by_id)
-        checked = []
-        if eligible:
-            try:
-                checked = self.models.reason(
-                    self.run, "model:verify:comparisons:v1", ComparisonVerification,
-                    "Independently compare the named synopsis claim with the cited records of the primary work. "
-                    "Return one entry per assertion, including unknown "
-                    "with an explanation when the relationship cannot be established. Cite only provided source IDs "
-                    "for that assertion, including at least one primary record. Describe documented facts, and never "
-                    "infer absence from shallow evidence. Check for a specific shared feature even when the "
-                    "whole contribution cannot be compared. A documented metric, input, output or procedure "
-                    "can be shared while the broader design remains unresolved. For any such feature, provide "
-                    "shared_feature with exact synopsis and primary-source quotations and their IDs; name exactly "
-                    "what they share. An abstract or README can establish a stated overlap, "
-                    "but cannot establish a supported difference in implementation.",
-                    {**inputs, "evidence": comparison_sources, "counter_evidence": [], "assertions": eligible},
-                )["comparisons"]
-            except Blocked as error:
-                if error.status in ("cancelled", "waiting_retry", "needs_input"):
-                    raise
-                assertion_issue = "Comparison check: " + str(error)
-        comparison_findings = apply_comparison_checks(
-            analysis, comparisons, checked, sources_by_id, passages
-        )
-        remaining = [item for item in assertions if item["type"] != "comparison"]
-        if remaining:
-            try:
-                verification.update(self.models.reason(
-                    self.run, "model:verify:assertions:v2", AssertionVerification,
-                    "Check supplied assertions against their cited complete passages and original synopsis. "
-                    "Return a short finding for each ID. Check candidates and their prior-art comparisons. "
-                    "For a partially supported inference provide only the narrower supported statement and citations "
-                    "in qualified_inferences. Never certify novelty or infer absence from incomplete coverage.",
-                    {**inputs, "assertions": remaining},
-                ))
-            except Blocked as error:
-                if error.status in ("cancelled", "waiting_retry", "needs_input"):
-                    raise
-                assertion_issue = " ".join(filter(None, (assertion_issue, str(error))))
-        for item in verification["findings"]:
-            assertion = next((a for a in assertions if a["id"] == item["assertion"]), None)
-            if item["status"] != "supported" or assertion is None:
+        visuals = {row["id"] for row in proof.get("records", []) if row["grounding"] == "visual_relation"}
+        works, evidence = self.inputs(index)
+        complete = bool(context) and (self.row["extension"] in ("txt", "md") or
+            {row["locator"] for row in context} == {row["page"] for row in proposal["manifest"]})
+        records = {"proposal": self.compact_claims(locators), "synopsis_text": context,
+                   "visual_review": proof, "unconfirmed_proposal_ids": sorted(unconfirmed),
+                   "evidence": evidence, "source_coverage": self.coverage(works),
+                   "complete_synopsis_coverage": complete}
+        return records, passages, synopsis_ids, visuals
+
+    def check_comparisons(self, index):
+        if self.get(f"checked_analysis:{index}") is not None:
+            return
+        analysis = self.get(f"analysis:{index}")
+        inputs, passages, synopsis_ids, visuals = self.prepared_evidence(index)
+        works, evidence = self.inputs(index)
+        assertions = checks(analysis, {"judgments": [], "candidates": []},
+                            [*inputs["proposal"], *inputs["synopsis_text"]], evidence, works, self.run)
+        comparisons = [row for row in assertions if row["type"] == "comparison"]
+        recover_comparison_sources(comparisons, evidence, inputs["proposal"])
+        findings = []
+        for work in works:
+            rows = [row for row in comparisons if row["work"] == work["id"]]
+            if not rows:
                 continue
-            refs = set(assertion["evidence"])
-            if unconfirmed.intersection(refs):
-                item.update(
-                    status="uncertain", reason="Material proposal observations could not be confirmed."
+            sources = {row["id"]: row for row in evidence if row["work"] == work["id"]}
+            eligible = comparison_inputs(rows, synopsis_ids, sources)
+            eligible_ids = {row["id"] for row in eligible}
+            checked = [{"assertion": row["assertion"], "relationship": row["relationship"],
+                        "reason": row["reason"], "evidence": row["evidence"],
+                        "shared_feature": row.get("shared_feature"),
+                        "documented_contrast": row.get("documented_contrast")}
+                       for row in analysis["comparisons"] if row["work"] == work["id"]
+                       and row["assertion"] in eligible_ids]
+            subset = {**analysis, "comparisons": [row for row in analysis["comparisons"] if row["work"] == work["id"]]}
+            findings.extend(apply_comparison_checks(subset, rows, checked, sources, passages, visuals))
+        structural = {row["assertion"]: row for row in findings}
+        material = [row for row in comparisons if structural.get(row["id"], {}).get("status") == "supported"
+                    and next(item["relationship"] for item in analysis["comparisons"]
+                             if item["assertion"] == row["id"]) != "unknown"]
+        semantic = []
+        comparison_issues = []
+        for batch, unit in enumerate(record_batches(material, 24_000, max_records=24)):
+            try:
+                semantic.extend(self.models.reason(
+                    self.run, f"model:check-comparisons:v3:{index}:{batch}", AssertionVerification,
+                    "Check the supplied comparisons against original synopsis and source passages. "
+                    "Quotation existence was checked in code; now check whether the claimed relationship follows. "
+                    "A shared feature is not whole-system equivalence; a documented contrast is not proof of absence "
+                    "or novelty. Mark overstated relationships unsupported and ambiguous ones uncertain. "
+                    "Return one finding for each assertion ID; no qualified inferences are needed.",
+                    {**inputs, "assertions": unit, "comparisons": analysis["comparisons"]},
+                )["findings"])
+            except Blocked as error:
+                if error.status == "cancelled":
+                    raise
+                self.save(f"comparison_limit:{index}:{batch}", str(error))
+                comparison_issues.append(str(error))
+        from collections import Counter
+        counts = Counter(row["assertion"] for row in semantic)
+        checked_semantics = {row["assertion"]: row for row in semantic if counts[row["assertion"]] == 1}
+        for finding in findings:
+            if finding["assertion"] not in {row["id"] for row in material}:
+                continue
+            checked = checked_semantics.get(finding["assertion"])
+            if not checked or checked["status"] != "supported":
+                finding.update(status="uncertain", reason=checked["reason"] if checked else "Semantic comparison check was unavailable.")
+        by_id = {row["assertion"]: row for row in findings}
+        for item in analysis["comparisons"]:
+            state = by_id.get(item["assertion"], {})
+            if state.get("status") != "supported":
+                item.update(relationship="unknown", reason=state.get("reason", "Comparison remains unverified."))
+        self.save(f"comparison_assertions:{index}", comparisons)
+        self.save(f"comparison_findings:{index}", findings)
+        self.save(f"comparison_issues:{index}", comparison_issues)
+        self.save(f"checked_analysis:{index}", analysis)
+
+    def assess(self, state):
+        if self.get("panel") is not None:
+            return
+        index = state["round"]
+        self.check_comparisons(index)
+        inputs, _, _, _ = self.prepared_evidence(index)
+        analysis = self.analysis(index)
+        self.save("panel", self.models.reason(
+            self.run, "model:assessment:v1", PanelAssessment,
+            "Assess all five rubric criteria exactly once using the complete original synopsis, confirmed visuals "
+            "and checked prior-work comparisons. Judge proposal readiness: planned measurements and ordinary "
+            "implementation choices do not require completed results. A material defect needs a stated commitment, "
+            "traceable anchor and concrete effect on validity, feasibility or that commitment. An optional extra "
+            "experiment, deeper explanation or speculative weakness is compatible with sound. Missing detail is "
+            "a defect only if needed to establish viability and missing from complete synopsis coverage. "
+            "State contribution_basis: educational for attributed replication, engineering for a supported integration, "
+            "scientific for a claimed new research mechanism, otherwise unresolved. List the comparison assertion IDs "
+            "material to that contribution. Educational merit does not establish scientific originality. "
+            "Review candidate prior art with concrete feature relationships; no search hit alone proves equivalence.",
+            {**inputs, "rubric": RUBRIC, "comparisons": analysis["comparisons"],
+             "constraints": self.row["constraints"],
+             "candidates": {f"{self.run}:R{i}": row for i, row in enumerate(analysis["candidates"], 1)},
+             "works": [source_summary(w) for w in self.inputs(index)[0]],
+             "counter_search": self.get("counter_attempts", [])},
+        ))
+
+    def verify(self, state):
+        if self.get("verified") is not None:
+            return
+        index = state["round"]
+        analysis, panel = self.analysis(index), self.get("panel")
+        inputs, passages, synopsis_ids, visuals = self.prepared_evidence(index)
+        works, evidence = self.inputs(index)
+        evidence_ids = synopsis_ids | {row["id"] for row in evidence if row["access"] != "unverified_observation"}
+        judgments = final_judgments(
+            self.run, list(rubric_judgments(panel["judgments"])), passages, evidence_ids,
+            {w["id"] for w in works}, visuals=visuals, complete_coverage=inputs["complete_synopsis_coverage"],
+        )
+        issues = challenged_findings({"judgments": []}, judgments, synopsis_ids)
+        concerns = concern_records(self.run, issues)
+        decisions, repair_rows, dismissed, unresolved = [], [], [], {}
+        challenge_issue = None
+        if concerns:
+            try:
+                page_images = {}
+                if self.row["extension"] not in ("txt", "md"):
+                    original = (self.store.root / "evaluations" / self.run / "synopsis.pdf").read_bytes()
+                    page_images["images"] = [render_original_page(original, row["page"])
+                                             for row in self.get("proposal")["manifest"]]
+                outcome = self.models.reason(
+                    self.run, "model:material-challenge:v1", MaterialChallenge,
+                    "Resolve each supplied concern by exact ID. Check the complete synopsis and original external "
+                    "source evidence for counterevidence. Dismiss optional improvements and speculative consequences. "
+                    "Confirm only a material demonstrated failure of a stated commitment, or a materially overstated "
+                    "claim. For confirmation give its minimum sufficient repair, whether the central mechanism or "
+                    "objective must change, and cited original core commitment. Keep the stored anchor. "
+                    "A different explanation of an otherwise viable method is normally optional. "
+                    "Use unresolved for evidential ambiguity. Never create new concerns here. "
+                    "If operational inference requires the target answer, quote both dependency and operational "
+                    "commitment; evaluation-only answer use is different. Confirmed decisions must include matching "
+                    "repair details in defect; dismissed/unresolved decisions have defect=null. "
+                    "When original page images are supplied, check them for counterevidence that the text index "
+                    "or earlier interpretation may have missed, especially before confirming an omission.",
+                    {**inputs, "rubric": RUBRIC, "concerns": list(concerns.values()), "issues": issues,
+                     "comparisons": analysis["comparisons"], "constraints": self.row["constraints"]}, **page_images,
                 )
-            elif assertion["type"] in ("recommendation", "prior_art") and not refs <= evidence_ids:
-                item.update(status="uncertain", reason="The verifier did not receive all cited records.")
-        verification["findings"].extend(comparison_findings)
-        recommendations, complete = adjudicate(
-            self.run,
-            analysis,
-            review,
-            verification,
-            self.get("counter_attempts", []),
-            works,
-            assertions,
-            evidence_ids,
+                from collections import Counter
+                counts = Counter(row["concern_id"] for row in outcome["findings"])
+                for row in outcome["findings"]:
+                    concern = concerns.get(row["concern_id"])
+                    if (not concern or counts[row["concern_id"]] != 1 or row["criterion"] != concern["criterion"]
+                            or not set(row["synopsis_evidence"]) <= synopsis_ids):
+                        continue
+                    decisions.append(row)
+                    if row["decision"] == "confirmed":
+                        repair_rows.extend(anchor_confirmations([row["defect"]], {row["concern_id"]: concern}))
+                    elif row["decision"] == "dismissed":
+                        dismissed.append(row)
+            except Blocked as error:
+                if error.status == "cancelled":
+                    raise
+                challenge_issue = str(error)
+            confirmed_ids = {row["concern_id"] for row in repair_rows}
+            dismissed_ids = {row["concern_id"] for row in dismissed}
+            unresolved = {key: row for key, row in concerns.items() if key not in confirmed_ids | dismissed_ids}
+        resolved = final_judgments(
+            self.run, list(challenge_judgments({"sound": [row for row in dismissed if not any(
+                concern["criterion"] == row["criterion"] for concern in [*unresolved.values(), *repair_rows])],
+                "defects": repair_rows}, combine_sound=True, synopsis_ids=synopsis_ids)),
+            passages, evidence_ids, {w["id"] for w in works}, visuals=visuals,
+            complete_coverage=inputs["complete_synopsis_coverage"],
         )
-        self.save(
-            "verified",
-            dict(
-                analysis=analysis,
-                review=review,
-                recommendations=recommendations,
-                complete=complete,
-                assertions=assertions,
-                assertion_issue=assertion_issue,
-                defect_issue=defect_issue,
-                round=index,
-            ),
-        )
+        final = resolve_judgments(judgments, resolved, issues, require_repair=True)
+        remaining = record_unresolved_concerns(final, unresolved, unresolved)
+        # A novel-research claim must be resolved against relevant prior work before approval.
+        comparison_ids = {row["assertion"]: row for row in analysis["comparisons"]}
+        proposal_claims = self.get("proposal")["evidence"]
+        contribution_ids = {row["id"] for row in proposal_claims if row["kind"] == "contribution"} or {
+            row["id"] for row in proposal_claims if row["kind"] == "method"}
+        material = set(panel.get("material_comparisons", [])) | {
+            row["assertion"] for row in analysis["comparisons"] if row["claim"] in contribution_ids
+        }
+        scientific_unresolved = panel["contribution_basis"] in ("scientific", "unresolved") and (
+            not material or any(ref not in comparison_ids or comparison_ids[ref]["relationship"] == "unknown" for ref in material))
+        if scientific_unresolved:
+            for row in final:
+                if row["criterion"] == "contribution" and row["assessment"] == "sound":
+                    row.update(assessment="uncertain", reason="The claimed research contribution has material unresolved prior-art comparisons.")
+        review = {"reason": "", "verdict": None, "judgments": final,
+                  **{key: panel[key] for key in ("originality", "engineering", "education", "candidates", "unresolved")},
+                  "contribution_basis": panel["contribution_basis"]}
+        if not analysis["comparisons"] or all(row["relationship"] == "unknown" for row in analysis["comparisons"]):
+            review["originality"] = "Scientific originality remains unresolved because the examined comparisons were inconclusive."
+        assertions = checks(analysis, review, [*inputs["proposal"], *inputs["synopsis_text"]], evidence, works, self.run)
+        comparison_findings = self.get(f"comparison_findings:{index}", [])
+        other = [row for row in assertions if row["type"] != "comparison"]
+        verification = {"judgments": final, "findings": comparison_findings, "qualified_inferences": []}
+        assertion_issue = None
+        if other:
+            try:
+                for batch, unit in enumerate(record_batches(other, 24_000, max_records=24)):
+                    checked = self.models.reason(
+                        self.run, f"model:check-assertions:v1:{batch}", AssertionVerification,
+                        "Check every assertion against its complete cited passages and original synopsis. "
+                        "Use unsupported for overclaims, uncertain for missing evidence, and qualify partially "
+                        "supported statements. Never certify novelty or infer absence from incomplete coverage.",
+                        {**inputs, "assertions": unit},
+                    )
+                    by_id = {row["id"]: row for row in unit}
+                    for finding in checked["findings"]:
+                        assertion = by_id.get(finding["assertion"])
+                        if assertion and finding["status"] == "supported" and not set(assertion["evidence"]) <= evidence_ids:
+                            finding.update(status="uncertain", reason="A cited observation could not be confirmed.")
+                    verification["findings"].extend(checked["findings"])
+                    verification["qualified_inferences"].extend(checked["qualified_inferences"])
+            except Blocked as error:
+                if error.status == "cancelled":
+                    raise
+                assertion_issue = str(error)
+        recommendations, complete = adjudicate(self.run, analysis, review, verification,
+            self.get("counter_attempts", []), works, assertions, evidence_ids)
+        self.save("defect_ledger", {"concerns": concerns, "resolutions": decisions, "decisions": final,
+                                   "unresolved_repairs": remaining, "issue": challenge_issue})
+        self.save("visual_grounding", inputs["visual_review"])
+        self.save("review", review)
+        self.save("verified", {"analysis": analysis, "review": review, "recommendations": recommendations,
+            "novelty_directions": [], "complete": complete, "assertions": assertions,
+            "assertion_issue": assertion_issue, "defect_issue": challenge_issue,
+            "comparison_issue": "; ".join(self.get(f"comparison_issues:{index}", [])) if scientific_unresolved else None,
+            "round": index})
 
     def review_visuals(self, locators, relevant):
         reviewable = [
@@ -776,7 +929,7 @@ class Evaluation:
             return {}, set()
         pages = list(dict.fromkeys(item["locator"] for item in sorted(
             reviewable, key=lambda item: item["access"] != "visual_observation"
-        )))[:2]
+        )))
         path = self.store.directory(self.run).parent.parent / "synopsis.pdf"
         raw = path.read_bytes()
         manifest = self.get("proposal")["manifest"]
@@ -792,22 +945,18 @@ class Evaluation:
                 if record["id"] in eligible
                 and record["document_sha256"] == document_hash
                 and eligible[record["id"]]["locator"] == record["page"]
+                and (eligible[record["id"]]["access"] == "visual_observation"
+                     or (record["grounding"] == "verified_transcription" and record.get("transcription")))
             ]
             return {**frozen, "records": records}, set(eligible) - {record["id"] for record in records}
         records, uncertainties = [], []
         for page in pages:
             page_items = [item for item in reviewable if item["locator"] == page]
             try:
-                image = render_original_page(raw, page)
-                finding = self.models.reason(
-                    self.run, f"model:visual:v2:{page}", VisualCheck,
-                    "Confirm only listed observations directly supported by the legible original page. "
-                    "For clearly readable cited prose, provide a short verbatim transcription keyed by "
-                    "its observation ID. For diagram relationships leave transcription empty. State uncertainty.",
-                    page_items, image=image,
-                )
+                finding, image_hash = confirm_observations(
+                    self.models, self.run, f"model:visual:v3:{page}", raw, page, page_items)
             except Blocked as error:
-                if error.status in ("cancelled", "waiting_retry", "needs_input"):
+                if error.status == "cancelled":
                     raise
                 uncertainties.append(f"Page {page}: {error}")
                 break
@@ -821,9 +970,11 @@ class Evaluation:
                 transcription = ""
                 if item["access"] != "visual_observation":
                     transcription = " ".join(finding.get("transcription", {}).get(item["id"], "").split())
+                    if not transcription:
+                        continue
                 records.append({
                     "id": item["id"], "page": page, "document_sha256": document_hash,
-                    "image_sha256": digest(image), "region": "whole_page", "text": item["text"],
+                    "image_sha256": image_hash, "region": "whole_page", "text": item["text"],
                     "grounding": "verified_transcription" if transcription else "visual_relation",
                     "transcription": transcription,
                 })
@@ -848,14 +999,23 @@ class Evaluation:
             limitations.append(issue)
         if refinement_limit := self.get("refinement_limit"):
             limitations.append(refinement_limit)
+        if planning_limit := self.get("planning_limit"):
+            limitations.append(planning_limit)
+        if review_limit := self.get("review_limit"):
+            limitations.append(review_limit)
         if verified and verified.get("assertion_issue"):
             limitations.append("Comparison and inference support check: " + verified["assertion_issue"])
         if verified and verified.get("defect_issue"):
             limitations.append("Disputed rubric findings: " + verified["defect_issue"])
+        limitations.extend("Prior-work relationship check: " + message
+                           for message in self.get(f"comparison_issues:{index}", []))
         if any(a["status"] != "success" for a in attempts):
             limitations.append(
                 "One or more discovery or counter-search requests failed. See the search log."
             )
+        complete = bool(verified and verified["complete"])
+        blocker = (issue or (verified or {}).get("defect_issue") or
+                   (verified or {}).get("comparison_issue")) if not complete else None
         data = {
             "version": 1,
             "id": self.run,
@@ -865,10 +1025,13 @@ class Evaluation:
             "proposal_evidence": proposal.get("evidence", []) + self.get("synopsis_context", []),
             "page_manifest": proposal.get("manifest", []),
             "frozen_assessment": self.get("frozen_assessment"),
+            "research_snapshot": self.get("research_snapshot"),
             "visual_grounding": self.get("visual_grounding", {}),
             "issue": issue,
             "constraints": self.row["constraints"],
-            "assessment_status": "complete" if verified and verified["complete"] else "incomplete",
+            "assessment_status": "complete" if complete else "incomplete",
+            "incomplete_reason": None if complete else ("operational" if blocker else "substantive"),
+            "incomplete_detail": blocker,
             "works": [report_work(w) for w in works],
             "evidence": evidence,
             "searches": [
@@ -881,6 +1044,7 @@ class Evaluation:
             "comparisons": verified["analysis"]["comparisons"] if verified else [],
             "gaps": verified["analysis"]["gaps"] if verified else [],
             "recommendations": verified["recommendations"] if verified else [],
+            "novelty_directions": verified.get("novelty_directions", []) if verified else [],
             "assertions": verified["assertions"] if verified else [],
         }
         return data
@@ -907,7 +1071,7 @@ def submit_frozen_assessment(store, source, request_id):
     packet = {
         "proposal": proposal,
         "works:0": {"selected": job.selected(index), "found": job.get(f"works:{index}")["found"]},
-        "analysis:0": job.get(f"analysis:{index}"),
+        "analysis:0": (verified or {}).get("analysis") or job.analysis(index),
         "discovery:0": job.all_attempts(index),
         "counter_attempts": job.get("counter_attempts", []),
         "counter_works": job.get("counter_works", []),
@@ -915,6 +1079,13 @@ def submit_frozen_assessment(store, source, request_id):
     }
     if any(value is None for value in packet.values()):
         raise Blocked("The source evaluation does not have a complete saved evidence packet.")
+    if verified and job.get(f"comparison_findings:{index}") is not None:
+        packet["checked_analysis:0"] = verified["analysis"]
+        packet["candidate_generation"] = verified["analysis"]
+        packet["comparison_findings:0"] = job.get(f"comparison_findings:{index}")
+        packet["comparison_assertions:0"] = job.get(f"comparison_assertions:{index}", [])
+    if (grounding := job.get("synopsis_grounding")) is not None:
+        packet["synopsis_grounding"] = grounding
     if (context := job.get("synopsis_context")) is not None:
         packet["synopsis_context"] = context
     if (proof := job.get("visual_grounding")) and proof["records"]:
@@ -974,9 +1145,14 @@ def evaluate(store, saver, run, transport):
         initial = {"evaluation": run, "round": 0} if not state.values else None
         if initial is not None or state.next:
             snapshot = json.loads(job.row["config"])
-            if snapshot != store.settings.snapshot():
+            active = store.settings.snapshot()
+            diff_keys = [
+                k for k in ("version", "gemini", "router", "routing", "paid_fallback", "research_mode", "rubric")
+                if str(snapshot.get(k)) != str(active.get(k))
+            ]
+            if diff_keys:
                 raise Blocked(
-                    "This evaluation uses an earlier workflow or configuration revision. Submit a new evaluation.",
+                    f"This evaluation uses an earlier workflow configuration ({', '.join(diff_keys)} differ). Submit a new evaluation.",
                     "needs_input",
                 )
             with tracing_context(enabled=False):
@@ -993,10 +1169,8 @@ def evaluate(store, saver, run, transport):
         if error.status != "cancelled":
             store.save_partial(run, job.assemble(issue=str(error)))
         store.finish(run, error.status, str(error), error.retry_at)
-    except Exception as error:
-        LOG.error(
-            "Evaluation %s stopped during %s (%s)", run, store.get(run)["stage"], type(error).__name__
-        )
+    except Exception:
+        LOG.exception("Evaluation %s stopped during %s", run, store.get(run)["stage"])
         store.finish(
             run, "failed", "A local workflow step failed. Check the worker diagnostic and resume."
         )

@@ -21,6 +21,10 @@ MIMES = {
     "txt": {"text/plain"},
     "md": {"text/markdown", "text/plain"},
 }
+EVALUATOR_HEADING = re.compile(
+    r"(?im)^\s*(?:\\?#{1,6}\s*)?PART\s+2\s*[\u2013\u2014-]\s*PRIVATE\s+EVALUATOR\s+ANSWER\s+KEY\b"
+)
+EVALUATOR_MESSAGE = "Choose the student-only synopsis. This document includes the evaluator key."
 
 
 def pdf_manifest(raw):
@@ -51,6 +55,20 @@ def pdf_manifest(raw):
         {"page": index, "document_sha256": digest(raw), "status": "validated"}
         for index in range(1, len(reader.pages) + 1)
     ]
+
+
+def pdf_citation_links(raw):
+    reader = PdfReader(io.BytesIO(raw), strict=True)
+    links = []
+    for page in reader.pages:
+        for annotation in page.get("/Annots", []):
+            action = annotation.get_object().get("/A")
+            if action:
+                action = action.get_object()
+                uri = action.get("/URI")
+                if action.get("/S") == "/URI" and isinstance(uri, str):
+                    links.append(uri)
+    return list(dict.fromkeys(links))
 
 
 def validate(filename, raw, mime=None):
@@ -103,10 +121,8 @@ def validate(filename, raw, mime=None):
             body = raw.decode("utf-8-sig")
             if not body.strip() or "\0" in body or len(body) > MAX_TEXT:
                 raise ValueError(f"Use non-empty UTF-8 text with at most {MAX_TEXT:,} characters.")
-            if re.search(r"(?im)^\\?#\s*PART 2\s*[—-]\s*PRIVATE EVALUATOR ANSWER KEY", body):
-                raise ValueError(
-                    "Choose the student-only synopsis. This document includes the evaluator key."
-                )
+            if EVALUATOR_HEADING.search(body):
+                raise ValueError(EVALUATOR_MESSAGE)
     except UnicodeError:
         raise ValueError("Save text documents as UTF-8.") from None
     except (ValueError,):
@@ -268,7 +284,14 @@ def proposal_evidence(proposal, medium, locators, evaluation, page_text=None):
             else (page_text or {}).get(locator, "")
         )
         quotation = " ".join(claim["passage"].split())
-        matched = bool(quotation and quotation in " ".join(source.split()))
+        first_line_length = len(" ".join(locators[locator - 1].split())) if medium == "text" else None
+        matched = False
+        if quotation:
+            # A quotation can span lines, but its first character belongs to the cited line.
+            start = r"(?<!\w)" if quotation[0].isalnum() else ""
+            end = r"(?!\w)" if quotation[-1].isalnum() else ""
+            matches = re.finditer(start + re.escape(quotation) + end, " ".join(source.split()))
+            matched = any(first_line_length is None or match.start() < first_line_length for match in matches)
         output.append(
             dict(
                 id=f"{evaluation}:S{index}",

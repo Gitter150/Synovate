@@ -4,6 +4,8 @@ from hashlib import sha256
 from pathlib import Path
 
 from .evidence import evidence_packet
+from .planning import normalize_query
+from .reader import source_passage
 
 RUBRIC = json.loads(Path(__file__).with_name("rubric.json").read_text(encoding="utf-8"))
 REPAIR_SCOPE = {
@@ -20,6 +22,43 @@ def local_id(value, allowed, run):
         return value
     qualified = f"{run}:{value}"
     return qualified if qualified in allowed else None
+
+
+def ground_analysis(result, proposal, works, packet):
+    claims = {row["id"] for row in proposal}
+    work_ids = {row["id"] for row in works}
+    sources = {row["id"]: row for row in packet}
+    comparisons = []
+    for row in result["comparisons"]:
+        if row["claim"] not in claims or row["work"] not in work_ids:
+            continue
+        refs = list(dict.fromkeys(
+            ref for ref in row["evidence"] if ref in sources and sources[ref]["work"] == row["work"]
+        ))
+        usable = {sources[ref]["access"] for ref in refs if sources[ref]["access"] not in
+                  {"metadata_only", "unverified_observation"} and
+                  (sources[ref]["access"] != "visual_observation" or sources[ref].get("confirmed"))}
+        if (not usable
+                or row["relationship"] == "supported_difference"
+                and not usable & {"full_text", "code_inspected", "visual_observation"}):
+            row = {**row, "relationship": "unknown",
+                   "reason": "The selected source passages do not establish this relationship."}
+        comparisons.append({**row, "evidence": refs})
+
+    def clean_queries(queries):
+        return [
+            {**query, "terms": terms} for query in queries
+            if (terms := normalize_query(query["terms"], query["source"]))
+        ]
+
+    candidates = []
+    for row in result["candidates"]:
+        refs = set(row["evidence"])
+        queries = clean_queries(row["queries"])
+        if refs & claims and refs <= claims | sources.keys() and len({q["terms"].casefold() for q in queries}) == 2:
+            candidates.append({**row, "queries": queries})
+    return {**result, "comparisons": comparisons, "candidates": candidates, "gaps": [],
+            "follow_up": clean_queries(result["follow_up"])}
 
 
 def checks(analysis, review, proposal_evidence, evidence, works, run):
@@ -42,9 +81,11 @@ def checks(analysis, review, proposal_evidence, evidence, works, run):
         if not primary_refs:
             source_refs = []
         item.update(claim=claim, work=work, evidence=source_refs)
-        access = {sources[key]["access"] for key in primary_refs}
-        if not access - {"metadata_only"} or (
-            item["relationship"] == "supported_difference" and "full_text" not in access
+        usable = {sources[ref]["access"] for ref in primary_refs if sources[ref]["access"] not in
+                  {"metadata_only", "unverified_observation"} and
+                  (sources[ref]["access"] != "visual_observation" or sources[ref].get("confirmed"))}
+        if not usable or (
+            item["relationship"] == "supported_difference" and not usable & {"full_text", "code_inspected", "visual_observation"}
         ):
             item["relationship"] = "unknown"
             item["reason"] = "Available evidence does not establish the relationship."
@@ -123,6 +164,9 @@ def checks(analysis, review, proposal_evidence, evidence, works, run):
     review["candidates"] = candidate_findings
     rubric_refs = sorted({ref for item in review["judgments"] for ref in item["evidence"]})
     for field in ("originality", "engineering", "education"):
+        if not review.get(field):
+            review[field] = "Unresolved within the examined evidence."
+            continue
         assertions.append(
             {
                 "id": f"{run}:{field}",
@@ -137,11 +181,18 @@ def checks(analysis, review, proposal_evidence, evidence, works, run):
 def validate_finding(run, item, passages, evidence_ids, work_ids, visuals, complete_coverage):
     item = item.copy()
     cited = item.pop("synopsis_evidence", []) + item["evidence"]
-    refs = [local_id(ref, evidence_ids, run) for ref in cited if local_id(ref, work_ids, run) is None]
+    refs = [
+        identifier for ref in cited if local_id(ref, work_ids, run) is None
+        and (identifier := local_id(ref, evidence_ids, run)) is not None
+    ]
     viable, defect = item.pop("viable"), item.pop("defect")
     item["assessment"] = "uncertain"
-    if None in refs or not (passages.keys() | visuals).intersection(refs):
-        if viable is True and defect is None and None not in refs:
+    if viable is None and not refs:
+        return {**item, "evidence": []}
+    if not (passages.keys() | visuals).intersection(refs):
+        if viable is True and defect is None and all(
+            local_id(ref, evidence_ids | work_ids, run) is not None for ref in cited
+        ):
             item["agrees_without_synopsis"] = True
         return {**item, "reason": "The finding lacks valid synopsis evidence.", "evidence": [], "assumptions": []}
 
@@ -150,7 +201,7 @@ def validate_finding(run, item, passages, evidence_ids, work_ids, visuals, compl
         item["assessment"] = "sound"
     elif viable is False and defect is not None:
         quotation = " ".join((defect["quotation"] or "").split())
-        matches = [ref for ref, passage in passages.items() if quotation and quotation in passage]
+        matches = [ref for ref, passage in passages.items() if source_passage(quotation, passage)]
         cited_matches = [ref for ref in refs if ref in matches]
         if not cited_matches and len(matches) == 1:
             cited_matches = matches
@@ -165,7 +216,7 @@ def validate_finding(run, item, passages, evidence_ids, work_ids, visuals, compl
                 for role in ("reference", "use"):
                     ref = local_id(runtime_answer[role + "_evidence"], passages.keys(), run)
                     quote = " ".join(runtime_answer[role + "_quote"].split())
-                    if quote and quote in passages.get(ref, ""):
+                    if source_passage(quote, passages.get(ref, "")):
                         proof_refs.append(ref)
                 if len(proof_refs) == 2 and runtime_answer["reference_quote"] != runtime_answer["use_quote"]:
                     # A deployable rule cannot be preserved if it requires the very answer it must produce.
@@ -175,7 +226,7 @@ def validate_finding(run, item, passages, evidence_ids, work_ids, visuals, compl
                     central = proof_refs[-1]
             commitment = " ".join(defect.get("core_commitment", "").split())
             if REPAIR_SCOPE.get(defect.get("repair_impact")) == "replace_core" and (
-                central not in visuals and (not commitment or commitment not in passages.get(central, ""))
+                central not in visuals and not source_passage(commitment, passages.get(central, ""))
             ):
                 central = None
             item["evidence"] = list(dict.fromkeys([
@@ -293,18 +344,111 @@ def resolve_judgments(judgments, challenged, issues, *, require_repair=False):
     return result
 
 
+def record_unresolved_concerns(final, undismissed, confirmed):
+    resolved = set()
+    for row in final:
+        for finding in (row, *row.get("additional_defects", [])):
+            if finding["assessment"] in ("revision", "substantial_defect"):
+                resolved.add(finding.get("concern_id"))
+    unresolved = {
+        key: row for key, row in undismissed.items()
+        if key not in resolved and (key in confirmed or ":provisional:" not in key)
+    }
+    for row in final:
+        remaining = [item for item in unresolved.values() if item["criterion"] == row["criterion"]]
+        if remaining:
+            row["unresolved_material"] = True
+            row["evidence"] = list(dict.fromkeys([
+                *row["evidence"], *(ref for item in remaining for ref in item["evidence"]),
+            ]))
+    return list(unresolved)
+
+
+def inconsistent_provisional_review(review):
+    labels = {row["assessment"] for row in review["judgments"]}
+    expected = (
+        "unacceptable" if "substantial_defect" in labels else
+        "needs_revision" if "revision" in labels else
+        "acceptable" if labels == {"sound"} else None
+    )
+    return review.get("verdict") is not None and review["verdict"] != expected
+
+
 def challenged_findings(review, judgments, proposal_ids):
     issues = {
-        item["criterion"]: {"provisional_concern": item["reason"]}
+        item["criterion"]: {"provisional_concern": item["reason"],
+                            "provisional_anchor": item.get("observed_anchor"),
+                            "provisional_evidence": sorted(proposal_ids.intersection(item["evidence"]))}
         for item in review["judgments"]
         if item["assessment"] in ("revision", "substantial_defect") and proposal_ids.intersection(item["evidence"])
-    }
+        and (review.get("rubric_contract") != 2 or item.get("observed_anchor"))
+    } if not inconsistent_provisional_review(review) else {}
     for item in judgments:
         rows = [item, *item.get("additional_defects", [])]
-        defects = [{**row["pending_defect"], "id": row["concern"]} for row in rows if row.get("pending_defect")]
+        defects = [{**row["pending_defect"], "id": row["concern"], "evidence": row["evidence"],
+                    "reason": row["reason"]} for row in rows if row.get("pending_defect")]
         if defects:
             issues.setdefault(item["criterion"], {})["proposed_defects"] = defects
     return issues
+
+
+def concern_records(run, issues):
+    records = {}
+    for criterion, issue in issues.items():
+        for defect in issue.get("proposed_defects", []):
+            records[defect["id"]] = {**defect, "criterion": criterion}
+        if not issue.get("proposed_defects") and issue.get("provisional_concern"):
+            identifier = f"{run}:provisional:{criterion}"
+            records[identifier] = {"id": identifier, "criterion": criterion, "reason": issue["provisional_concern"],
+                                   "evidence": issue["provisional_evidence"]}
+            if anchor := issue.get("provisional_anchor"):
+                records[identifier].update(quotation=anchor, basis="observed")
+    return records
+
+
+def apply_concern_decisions(concerns, findings, proposal_ids):
+    counts = Counter(row["concern_id"] for row in findings)
+    dismissed, confirmed, remaining = {}, {}, concerns.copy()
+    for row in findings:
+        key = row["concern_id"]
+        concern = concerns.get(key)
+        refs = row["synopsis_evidence"]
+        if (counts[key] != 1 or not concern or concern["criterion"] != row["criterion"]
+                or not refs or not set(refs) <= proposal_ids):
+            continue
+        if row["decision"] == "dismissed":
+            remaining.pop(key)
+            dismissed.setdefault(row["criterion"], []).append(row)
+        elif row["decision"] == "confirmed":
+            confirmed[key] = {**concern, "confirmation": row}
+    still_disputed = {row["criterion"] for row in remaining.values()}
+    sound = [
+        {"criterion": key, "reason": " ".join(row["reason"] for row in rows),
+         "synopsis_evidence": list(dict.fromkeys(ref for row in rows for ref in row["synopsis_evidence"]))}
+        for key, rows in dismissed.items() if key not in still_disputed
+    ]
+    return remaining, confirmed, sound
+
+
+def anchor_confirmations(rows, concerns):
+    counts = Counter(row.get("concern_id") for row in rows)
+    for row in rows:
+        key = row.get("concern_id")
+        concern = concerns.get(key)
+        if counts[key] != 1 or not concern or concern["criterion"] != row["criterion"]:
+            continue
+        if row.get("materiality") == "optional_improvement":
+            continue
+        if concern.get("visual_evidence"):
+            row = {**row, "anchor_type": "visual", "anchor": concern["visual_evidence"]}
+        elif concern.get("quotation"):
+            row = {**row, "anchor_type": "omission" if concern["basis"] == "omission" else "quotation",
+                   "anchor": concern["quotation"]}
+        elif not row.get("anchor_type") or not row.get("anchor"):
+            continue
+        yield {**row, "synopsis_evidence": list(dict.fromkeys(
+            concern["evidence"] + row["synopsis_evidence"]
+        ))}
 
 
 def challenge_judgments(result, *, combine_sound=False, synopsis_ids=()):
@@ -339,7 +483,22 @@ def challenge_judgments(result, *, combine_sound=False, synopsis_ids=()):
         yield {
             **{key: row[key] for key in ("criterion", "reason", "synopsis_evidence")},
             "viable": False, "defect": defect, "evidence": [], "assumptions": [],
+            **({"concern_id": row["concern_id"]} if row.get("concern_id") else {}),
         }
+
+
+def rubric_judgments(panel):
+    sound, defects = [], []
+    for criterion, outcome in panel.items():
+        row = {key: outcome[key] for key in ("reason", "synopsis_evidence")}
+        row["criterion"] = criterion
+        if outcome["status"] == "sound":
+            sound.append(row)
+        elif outcome["status"] == "defect":
+            defects.append({**row, **outcome["defect"]})
+        else:
+            yield {**row, "viable": None, "defect": None, "evidence": [], "assumptions": []}
+    yield from challenge_judgments({"sound": sound, "defects": defects})
 
 
 def recover_comparison_sources(assertions, evidence, proposal):
@@ -358,6 +517,7 @@ def recover_comparison_sources(assertions, evidence, proposal):
         if matched:
             item["primary_evidence"] = [matched[0]["id"]]
             item["evidence"] = [item["claim"], matched[0]["id"]]
+            item["recovered_source"] = True
 
 
 def comparison_inputs(assertions, proposal_ids, source_ids):
@@ -371,11 +531,12 @@ def comparison_inputs(assertions, proposal_ids, source_ids):
             **{key: item[key] for key in ("id", "claim", "work")},
             "primary_evidence": primary,
             "evidence": [item["claim"], *(ref for ref in item["evidence"] if ref in source_ids)],
+            **({"requires_quoted_feature": True} if item.get("recovered_source") else {}),
         })
     return eligible
 
 
-def apply_comparison_checks(analysis, assertions, checks, sources, synopsis_passages=None):
+def apply_comparison_checks(analysis, assertions, checks, sources, synopsis_passages=None, synopsis_visuals=()):
     by_id = {item["id"]: item for item in assertions}
     counts = Counter(row["assertion"] for row in checks)
     findings = {row["assertion"]: row for row in checks if counts[row["assertion"]] == 1}
@@ -389,23 +550,35 @@ def apply_comparison_checks(analysis, assertions, checks, sources, synopsis_pass
         allowed = {ref for ref in assertion["evidence"] if ref in sources}
         access = {sources[ref]["access"] for ref in primary & allowed}
         if not row or not selected <= allowed or not primary or (
-            row["relationship"] != "unknown" and not access - {"metadata_only"}
-        ) or (row["relationship"] == "supported_difference" and not access & {"full_text", "code_inspected"}):
+            row["relationship"] != "unknown" and not access - {"metadata_only", "unverified_observation"}
+        ) or (row["relationship"] == "supported_difference" and not access & {"full_text", "code_inspected", "visual_observation"}):
             support.append(dict(assertion=identifier, status="uncertain", reason=(
                 assertion.get("coverage_issue") or "The verifier did not establish a source-backed relationship."
             )))
             continue
-        if row["relationship"] == "unknown" and (shared := row.get("shared_feature")):
-            source_ref, synopsis_ref = shared["source_evidence"], shared["synopsis_evidence"]
+        grounded_feature = False
+        for field in ("shared_feature", "documented_contrast"):
+            proof = row.get(field)
+            if not proof:
+                continue
+            source_ref, synopsis_ref = proof["source_evidence"], proof["synopsis_evidence"]
             synopsis_text = (synopsis_passages or {}).get(synopsis_ref, "")
-            source_quote, synopsis_quote = (" ".join(shared[key].split())
-                                             for key in ("source_quote", "synopsis_quote"))
-            if (source_ref in primary and sources[source_ref]["access"] != "metadata_only"
-                    and source_quote and source_quote in " ".join(sources[source_ref]["passage"].split())
-                    and synopsis_quote and synopsis_quote in synopsis_text):
-                row = {**row, "relationship": "partial_overlap", "reason": (
-                    "Documented shared feature: " + shared["feature"] + ". " + row["reason"]
-                )}
+            source_visual = (sources.get(source_ref, {}).get("access") == "visual_observation"
+                             and sources[source_ref].get("confirmed"))
+            if (synopsis_ref != assertion["claim"] or source_ref not in primary
+                    or sources[source_ref]["access"] in ("metadata_only", "unverified_observation")
+                    or not (source_visual or source_passage(proof["source_quote"], sources[source_ref]["passage"]))
+                    or not (synopsis_ref in synopsis_visuals or source_passage(proof["synopsis_quote"], synopsis_text))):
+                continue
+            grounded_feature = True
+            if row["relationship"] == "unknown" or assertion.get("recovered_source"):
+                label = "Documented shared feature" if field == "shared_feature" else "Documented contrast"
+                row = {**row, "relationship": "partial_overlap" if field == "shared_feature" else field,
+                       "reason": f"{label}: {proof['feature']}. {row['reason']}"}
+            break
+        if not grounded_feature and row["relationship"] != "unknown":
+            row = {**row, "relationship": "unknown",
+                   "reason": "The recovered source passage has no verified two-sided comparison."}
         item.update(relationship=row["relationship"], reason=row["reason"], evidence=list(dict.fromkeys(row["evidence"])))
         assertion.update(relationship=row["relationship"], text=row["reason"],
                          evidence=[assertion["claim"], *item["evidence"]])
@@ -461,25 +634,27 @@ def adjudicate(run, analysis, review, verified, attempts, works, assertions, evi
         nearest = {w["id"] for w in works if hits.intersection(w["keys"])}
         if item["status"] == "rejected" or statuses.get(cid, {}).get("status") != "supported":
             continue
-        if (
-            len({search["terms"].casefold() for search in direct}) < 2
-            or any(a["status"] != "success" for a in direct)
-        ):
-            item = {
-                **item,
-                "status": "unresolved",
-                "distinction": "Counter-search or evidence review was incomplete.",
-            }
+        complete_search = (
+            len({" ".join(search["terms"].split()).casefold() for search in direct}) >= 2
+            and all(a["status"] == "success" for a in direct)
+        )
         relations = [
             relation for relation in item.get("prior_art", [])
             if statuses.get(relation["assertion"], {}).get("status") == "supported"
         ]
         item = {**item, "prior_art": relations}
-        if item["status"] == "potentially_original":
-            overlap = {relation["work"] for relation in relations if relation["relationship"] == "overlap"}
-            differences = {relation["work"] for relation in relations if relation["relationship"] == "documented_difference"}
-            if overlap:
+        overlap = any(relation["relationship"] == "overlap" for relation in relations)
+        if overlap:
+            if item["status"] != "established":
                 item.update(status="adaptation", distinction="Verified prior work overlaps the proposed mechanism.")
+        elif not complete_search:
+            item.update(status="unresolved", distinction="Counter-search or evidence review was incomplete.")
+        elif item["status"] == "potentially_original":
+            differences = {relation["work"] for relation in relations if relation["relationship"] == "documented_difference"}
+            selected_keys = {key for work in works for key in work["keys"]}
+            omitted = any(not selected_keys.intersection(work["keys"]) for a in searches for work in a["works"])
+            if omitted:
+                item.update(status="unresolved", distinction="Some counter-search results were outside the evidence review.")
             elif not nearest or not nearest <= differences:
                 item.update(status="unresolved", distinction="The available comparisons do not establish a distinction.")
         recommendations.append(
@@ -495,9 +670,12 @@ def adjudicate(run, analysis, review, verified, attempts, works, assertions, evi
     assessments = {item["assessment"] for item in judgments}
     if "substantial_defect" in assessments:
         verdict, decisive = "unacceptable", "substantial_defect"
-    elif "revision" in assessments and not any(item.get("unresolved_scope") for item in judgments):
+    elif "revision" in assessments and not any(
+        item.get("unresolved_scope") or item.get("unresolved_material") for item in judgments
+    ):
         verdict, decisive = "needs_revision", "revision"
-    elif assessments == {"sound"} and {item["criterion"] for item in judgments} == RUBRIC["criteria"].keys():
+    elif (assessments == {"sound"} and {item["criterion"] for item in judgments} == RUBRIC["criteria"].keys()
+          and not any(item.get("unresolved_material") for item in judgments)):
         verdict, decisive = "acceptable", "sound"
     else:
         verdict, decisive = None, "uncertain"
@@ -509,7 +687,8 @@ def adjudicate(run, analysis, review, verified, attempts, works, assertions, evi
         if len(reasons) > 2:
             reason += " See the rubric for the other findings."
     else:
-        unresolved = {item["criterion"] for item in reasons} | (RUBRIC["criteria"].keys() - {
+        unresolved = {item["criterion"] for item in judgments if
+                      item["assessment"] == "uncertain" or item.get("unresolved_material")} | (RUBRIC["criteria"].keys() - {
             item["criterion"] for item in judgments
         })
         criteria = ", ".join(label.lower() for key, label in RUBRIC["criteria"].items() if key in unresolved)

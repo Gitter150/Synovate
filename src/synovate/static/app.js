@@ -8,6 +8,7 @@ let timer;
 let revision = "";
 let view = "submit";
 let showAvailable = false;
+let reusedResult = false;
 const pendingKey = "synovate.pending-upload";
 
 function uploadToken(selected, constraints) {
@@ -73,9 +74,10 @@ for (const name of ["dragover", "dragleave", "drop"]) {
     }
   });
 }
-function select(id) {
+function select(id, reused = false) {
   if (!/^[a-f0-9]{32}$/.test(id || "")) return;
   run = id;
+  reusedResult = reused;
   revision = "";
   showAvailable = false;
   history.replaceState(null, "", "/?run=" + run);
@@ -90,21 +92,22 @@ get("upload").addEventListener("submit", async (event) => {
   const form = new FormData();
   const constraints = get("constraints").value;
   form.set("file", file);
-  form.set("request_id", uploadToken(file, constraints));
+  form.set("request_id", uploadToken(file, constraints + "|fresh=" + get("fresh").checked));
   form.set("constraints", constraints);
+  form.set("fresh", String(get("fresh").checked));
   const current = generation;
-  for (const id of ["start", "file", "remove", "constraints"]) get(id).disabled = true;
+  for (const id of ["start", "file", "remove", "constraints", "fresh"]) get(id).disabled = true;
   get("error").textContent = "";
   try {
     const data = await api("/api/evaluations", {method: "POST", body: form});
     if (current === generation) {
       clearPending();
-      select(data.id);
+      select(data.id, data.reused);
     }
   } catch (error) {
     if (current === generation) get("error").textContent = error.message;
   } finally {
-    for (const id of ["file", "remove", "constraints"]) get(id).disabled = false;
+    for (const id of ["file", "remove", "constraints", "fresh"]) get(id).disabled = false;
     get("start").disabled = !file;
   }
 });
@@ -177,6 +180,8 @@ async function poll(current) {
         const report = await api("/api/evaluations/" + id + "/report");
         if (current !== generation) return;
         renderReport(get("results"), report, data, () => toggleResults(false), action, alert);
+        if (reusedResult) get("results").prepend(element("p",
+          "Opened the matching completed evaluation. Choose a fresh evaluation on the upload form to run it again.", "notice"));
       } else {
         renderProgress(get("progress"), data, action, () => toggleResults(true));
       }

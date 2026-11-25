@@ -39,3 +39,13 @@ def test_long_comparison_table_and_bibliography():
         for page in report.pages
         for ref in page.get("/Annots", [])
     )
+
+
+def test_export_uses_the_saved_rubric_version_for_historical_reports():
+    from synovate.reporting import sections
+    report = {"id": "historical", "version": 1, "demo": False, "proposal": None,
+              "rubric": {"version": "historical-1", "criteria": {}}, "works": [], "proposal_evidence": [],
+              "evidence": [], "comparisons": [], "assertions": [], "recommendations": [], "gaps": [],
+              "limitations": [], "searches": []}
+    text = " ".join(label for kind, label, _ in sections(report) if kind != "table")
+    assert "Rubric vhistorical-1" in text

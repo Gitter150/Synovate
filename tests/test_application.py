@@ -14,7 +14,7 @@ from synovate.api import create_app
 from synovate.assessment import RUBRIC, adjudicate, checks, final_judgments, local_id, resolve_judgments
 from synovate.config import Blocked, Settings
 from synovate.demo import DEMO_TEXT, DemoModels
-from synovate.domain import AssertionVerification, Proposal, Review, RubricVerification
+from synovate.domain import AssertionVerification, PanelAssessment, Proposal, Review, RubricVerification
 from synovate.storage import Store
 from synovate.transport import Transport
 from synovate.workflow import Evaluation, worker
@@ -96,6 +96,8 @@ def test_counter_search_enriches_one_seed_and_one_repository(settings):
     queries = [{"source": "scholar", "terms": "prior term"}, {"source": "github", "terms": "repository"}]
     store.save(run, "analysis:0", {"candidates": [{"queries": queries}, {"queries": queries}]})
     store.save(run, "works:0", {"selected": []})
+    store.save(run, "checked_analysis:0", {"comparisons": []})
+    store.save(run, "candidate_generation", store.result(run, "analysis:0"))
     evaluation.research = Research()
     evaluation.counter({"round": 0})
     assert calls.count(("related", "f" * 40)) == 1
@@ -137,7 +139,7 @@ def test_queue_block_defer_and_requeue(settings):
     a, b = submit_demo(store, "a"), submit_demo(store, "b")
     assert store.claim() == a
     store.finish(a, "waiting_retry", "quota")
-    assert store.claim() is None and store.get(b)["status"] == "queued"
+    assert store.claim() == b
     store.request(a, "defer")
     assert store.claim() == b
     store.request(a, "requeue")
@@ -177,7 +179,7 @@ def test_rubric_and_verifier_keep_original_synopsis_details(settings, monkeypatc
     run = store.submit("protocol-context", "synopsis-01.pdf", pdf, "pdf", "")
     job = Evaluation(store, run, Transport())
 
-    def direct(_, operation, schema, task, medium, content):
+    def direct(_, operation, schema, task, medium, content, *, locator_limit=None):
         assert schema is Proposal and medium == "pdf" and content == pdf
         result = DemoModels().direct(run, operation, schema, task, medium, content)
         result["claims"][0].update(locator=1, passage="Implement two simple causal anomaly scorers")
@@ -192,19 +194,20 @@ def test_rubric_and_verifier_keep_original_synopsis_details(settings, monkeypatc
         assert all(not item["truncated"] for item in records["synopsis_text"])
         if schema is Review:
             result = DemoModels().reason(run, operation, schema, task, records)
-            for judgment in result["judgments"]:
+            for judgment in result["judgments"].values():
                 judgment.update(assessment="uncertain", evidence=[f"{run}:T1", f"{run}:Wunusable"])
             return result
         if schema is AssertionVerification:
             return DemoModels().reason(run, operation, schema, task, records)
-        assert schema is RubricVerification
-        assert all(item["evidence"] == [f"{run}:T1"] for item in records["provisional_judgments"])
-        assert all("assessment" not in item for item in records["provisional_judgments"])
-        return {"sound": [
-            {"criterion": key, "reason": "The proposed design is supported.",
-             "synopsis_evidence": [f"{run}:T1", f"{run}:T3"]}
+        assert schema is PanelAssessment
+        panel = {
+            key: {"status": "sound", "reason": "The proposed design is supported.",
+                  "synopsis_evidence": [f"{run}:T1", f"{run}:T3"]}
             for key in RUBRIC["criteria"]
-        ], "defects": []}
+        }
+        return {"judgments": panel, "contribution_basis": "educational", "material_comparisons": [],
+                "originality": "Replication", "engineering": "Integration", "education": "Useful",
+                "candidates": [], "unresolved": []}
 
     monkeypatch.setattr(job.models, "direct", direct)
     monkeypatch.setattr(job.models, "reason", reason)
@@ -227,10 +230,12 @@ def test_unrelated_synopsis_preserves_report_after_malformed_review(settings, mo
     def reason(self, evaluation, operation, schema, task, records, **kwargs):
         result = original(self, evaluation, operation, schema, task, records, **kwargs)
         if schema is Review:
-            result["judgments"][-1]["assessment"] = "uncertain"
+            result["judgments"]["evaluation"]["assessment"] = "uncertain"
         if schema is RubricVerification:
-            result["sound"][0] = dict(result["sound"][1])
-            result["sound"][-1].update(synopsis_evidence=["other-evaluation:S1"])
+            result["problem"] = {"status": "uncertain", "reason": "The problem could not be established.",
+                                 "synopsis_evidence": []}
+            result["contribution"].update(synopsis_evidence=["other-evaluation:S1"])
+            result["evaluation"].update(synopsis_evidence=["other-evaluation:S1"])
         return result
 
     monkeypatch.setattr(DemoModels, "reason", reason)
@@ -243,6 +248,18 @@ def test_unrelated_synopsis_preserves_report_after_malformed_review(settings, mo
     assert rubric["technical"]["assessment"] == "sound"
     for field in ("problem", "contribution", "evaluation"):
         assert rubric[field]["assessment"] == "uncertain" and rubric[field]["evidence"] == []
+
+
+def test_no_preliminary_rubric_request_is_needed(settings, monkeypatch):
+    store = Store(settings)
+    run = submit_demo(store)
+    original = DemoModels.reason
+    def reason(self, evaluation, operation, schema, task, records, **kwargs):
+        assert operation != "model:rubric:v3"
+        return original(self, evaluation, operation, schema, task, records, **kwargs)
+    monkeypatch.setattr(DemoModels, "reason", reason)
+    assert worker(store, once=True) == run
+    assert store.result(run, "report")["review"]["verdict"] == "needs_revision"
     assert store.get(run)["status"] == "completed"
 
 

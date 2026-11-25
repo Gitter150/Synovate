@@ -1,5 +1,7 @@
 # Synovate
 
+Current implementation contract: [Prototype architecture, workflow 3](docs/PROTOTYPE_ARCHITECTURE.md). Internal dollar/token admission caps and mandatory smoke gates have been removed; usage is still recorded.
+
 Synovate is a local synopsis-review workspace for undergraduate CSE projects. Upload one PDF, DOCX, or text synopsis, follow its evaluation through a durable sequential queue, inspect the supporting evidence, and download Word and PDF reports.
 
 ## Launch on Windows
@@ -22,29 +24,34 @@ Run the worker and the application in two PowerShell terminals, both from this d
 .\.venv\Scripts\synovate.exe serve
 ```
 
-Open [Synovate on localhost](http://127.0.0.1:8765) and choose **Run offline demo**. It uses the same queue, LangGraph checkpoints, results API, and report renderer as uploaded evaluations, with scripted evidence and zero provider calls. If a prior evaluation is holding the queue, defer or cancel it from **Evaluations** to proceed. Closing a browser tab leaves the worker running. Restarting the worker resumes the current evaluation from its checkpoint.
+Open [Synovate on localhost](http://127.0.0.1:8765) and choose **Run offline demo**. It uses the same queue, LangGraph checkpoints, results API, and report renderer as uploaded evaluations, with scripted evidence and zero provider calls. An executing evaluation owns the slot; waiting and failed jobs do not block later uploads. Closing a browser tab leaves the worker running. Restarting the worker resumes the current evaluation from its checkpoint.
 
 - PDF uploads support one to three pages, including scans and diagrams. Uploads are capped at 8 MB.
 - DOCX intake requires LibreOffice to preserve diagrams and layout. Install it separately or set `SYNOVATE_SOFFICE` to its executable. PDF and Word report downloads use the built-in renderers.
-- The API listens only on loopback. State and artifacts live in `data/`. Keep that directory intact across restarts, since it holds the pilot ledger as well as the reports.
+- The API listens only on loopback. State and artifacts live in `data/`. Keep that directory intact across restarts, since it holds checkpoints, evidence, usage and reports.
 
-## Enable live evaluation
+## Live evaluation
 
-Use public or synthetic synopses for provider checks. Keep keys in the existing local `.env`. Stop the worker while performing the one-off checks.
+Keep configured credentials in the existing `.env`. Direct Gemini reads native PDFs; if it is unavailable, the configured DeepSeek route receives rendered page images and available page text. The preferred OpenRouter provider can fail over to compatible providers. No internal dollar/token ceiling or smoke-test prerequisite blocks evaluation. Provider quotas, finite retries and cancellation still apply. Usage records include reported charges and uncertain reservations.
 
-1. Run `.\.venv\Scripts\synovate.exe doctor --live`. It checks model and key metadata without generating content.
-2. Use an OpenRouter API key with a **non-resetting spending limit of USD 2 or less**. The configured key passed this check. The default pinned endpoint is `deepinfra/fp8` for `deepseek/deepseek-v4.1-flash-1017`. It passed the capped structured image smoke test with the streaming adapter. Provider or key changes require a new smoke check.
-3. Use the Gemini keys already configured in `.env`. When the project's billing tier is unknown, Synovate counts the request's tokens and reserves the standard paid-rate estimate before generation. This reservation shares the existing smoke and pilot limits. Set `SYNOVATE_GEMINI_FREE_CONFIRMED=true` only if billing is disabled for every enabled Gemini project.
-4. When you are ready to authorize the limited synthetic generation, run `.\.venv\Scripts\synovate.exe smoke gemini` and `.\.venv\Scripts\synovate.exe smoke router`. Both check structured output and a visual marker. The Router smoke spends from a persistent USD 0.10 smoke allowance shared with the daily and pilot caps.
-5. Restart the worker with the same configuration. Submit one public synopsis and inspect its findings before running comparisons across cases.
+`doctor --live`, `smoke gemini`, `smoke router` and `source-check` are optional diagnostics. Stop the worker for one-off checks that share application storage. Use synthetic/public documents for capability diagnostics.
 
-`source-check` performs a separate bounded, journaled check of public retrieval. OpenAlex allowance calls check that the account has no prepaid funds and enough free allowance. Synovate uses explicit upstream pinning, a persistent local paid-request ledger, conservative unknown-charge reservations, and no automatic paid fallback.
-
-To repeat the assessment of a run with saved research evidence, run the command below from this directory. It queues a new evaluation using the saved synopsis, research, comparison and any confirmed visual evidence. Fresh assessment calls use the current workflow and count against the same spending ledger. The source report remains available.
+Identical website uploads reuse a compatible completed assessment. Select **Run a fresh evaluation** under team constraints to request fresh intake and research. A frozen reassessment preserves the saved synopsis, source evidence, checked comparisons and confirmed visuals while running a new assessment:
 
 ```powershell
 .\.venv\Scripts\synovate.exe reassess <evaluation-id>
 ```
+
+The source report remains available. Workflow-2 checkpoints are historical and cannot resume under workflow 3; their reports can still be downloaded or rebuilt without relabeling the saved rubric.
+
+For isolated live validation on the synthetic allowlisted fixtures:
+
+```powershell
+.\.venv\Scripts\python.exe scripts/run_benchmarks.py --data-dir data/validation/my-run
+.\.venv\Scripts\python.exe scripts/run_benchmarks.py --inputs benchmarks/inputs/synopsis-01.pdf --data-dir data/validation/frozen-run --repeats 3 --frozen
+```
+
+Each destination must be a new empty directory. The runner does not clear or cancel application jobs. Execution completion, verdict agreement, comparisons, reasons and usage are reported separately in `results.json`.
 
 ## Manual UI checklist
 
@@ -67,5 +74,5 @@ node --check src/synovate/static/views.js
 .\.venv\Scripts\python.exe scripts/check_fixtures.py
 ```
 
-The three student-only benchmark inputs are allowlisted in [the benchmark guide](benchmarks/README.md). The score command analyzes existing fixed and hybrid runs with matching configurations and budgets. It does not send provider requests.
+The three student-only benchmark inputs are allowlisted in [the benchmark guide](benchmarks/README.md). The score command analyzes existing fixed and hybrid runs with matching workflow and model configurations. It does not send provider requests.
 

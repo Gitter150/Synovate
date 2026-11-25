@@ -12,6 +12,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .config import MAX_UPLOAD, Settings
 from .demo import DEMO_TEXT
+from .guidance import assessment_interruption, report_guidance
 from .intake import validate_upload
 from .reporting import read_artifact
 from .storage import Store, digest
@@ -48,7 +49,9 @@ def status(store, run):
         ).fetchall()
         usage = db.execute(
             """SELECT COUNT(*) AS model_attempts, COALESCE(SUM(tokens),0) AS reserved_tokens,
-                             COALESCE(SUM(CASE WHEN kind='paid' THEN charge ELSE 0 END),0) AS cost_microus
+                             COALESCE(SUM(CASE WHEN kind='paid' THEN charge ELSE 0 END),0) AS cost_microus,
+                             COALESCE(SUM(CASE WHEN kind='paid' AND state IN ('unreported','uncertain')
+                                              THEN 1 ELSE 0 END),0) AS unreported_cost_attempts
                              FROM attempts WHERE evaluation=? AND kind IN ('paid','model')""",
             (run,),
         ).fetchone()
@@ -70,8 +73,7 @@ def status(store, run):
                 inspected,
                 sum(
                     bool(
-                        work.get("text")
-                        or work.get("readme")
+                        work.get("readme")
                         or work.get("reading", {}).get("observations")
                     )
                     for work in result["selected"]
@@ -100,6 +102,7 @@ def status(store, run):
         "usage": dict(usage),
         "formats": [fmt for fmt in formats if read_artifact(store, run, fmt) is not None],
         "has_report": store.result(run, "report") is not None or bool(row["error"]),
+        "reading_progress": store.result(run, "reading_progress") if row["stage"] in ("acquire", "compare", "counter") else None,
         "stages": [
             {
                 "id": key,
@@ -189,16 +192,17 @@ def create_app(settings=None):
         file: Annotated[UploadFile, File()],
         request_id: Annotated[str, Form()],
         constraints: Annotated[str, Form()] = "",
+        fresh: Annotated[bool, Form()] = False,
     ):
         if len(constraints) > 1500:
             raise HTTPException(422, "Keep constraints under 1,500 characters.")
         try:
             raw = file.file.read(MAX_UPLOAD + 1)
             filename, extension = validate_upload(file.filename or "", raw, file.content_type)
-            run = store.submit(request_token(request_id), filename, raw, extension, constraints.strip())
+            run = store.submit(request_token(request_id), filename, raw, extension, constraints.strip(), reuse=not fresh)
         except ValueError as error:
             raise HTTPException(422, str(error)) from None
-        return {"id": run}
+        return {"id": run, "reused": store.get(run)["request_id"] != request_token(request_id)}
 
     @app.post("/api/demo", status_code=201)
     def demo(request_id: Annotated[str, Form()]):
@@ -241,7 +245,7 @@ def create_app(settings=None):
                 }
         if not data:
             raise HTTPException(409, "The report is not ready.")
-        return data
+        return {**data, **assessment_interruption(data), "guidance": report_guidance(data)}
 
     @app.get("/api/evaluations/{run}/downloads/{extension}")
     def download(run: str, extension: str):

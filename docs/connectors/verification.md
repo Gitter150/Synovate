@@ -1,3 +1,5 @@
+> Historical connector observations. Workflow 3 uses compatible provider fallback, nonblocking usage accounting and safe public HTTPS PDF acquisition. See [PROTOTYPE_ARCHITECTURE.md](../PROTOTYPE_ARCHITECTURE.md) and the latest [implementation status](../../IMPLEMENTATION_STATUS.md) for current validation. Old cap/smoke requirements below no longer apply.
+
 # Connector verification
 
 2026-11-21, Asia/Calcutta. Checks used public source identities, a synthetic diagram for model generation and sanitized status output.

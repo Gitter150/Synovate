@@ -1,5 +1,149 @@
 # Synovate implementation status
 
+## Prototype cleanup - workflow 3, rubric 2 (24-25 November 2026)
+
+This entry supersedes older runtime policies below. The current contract is [docs/PROTOTYPE_ARCHITECTURE.md](docs/PROTOTYPE_ARCHITECTURE.md).
+
+- Removed application spending ceilings, cumulative token gates, assessment reserves, speculative daily quotas, shared outage circuits, mandatory smoke tests and price/provider pins. Preserve actual/uncertain usage and finite retries. Native document attempts and fallback share three attempts; explicit Resume journals another bounded cycle.
+- Released queue ownership on waiting, failure and input-required outcomes. Credential cooldowns distinguish replaced key values without storing secrets. Source recovery preserves previous failures and usage.
+- Replaced image-object extraction and sparse paper windows with whole-page rendering and all-page orientation, including vector drawings and scans. Batch orientation/confirmation, then reread specific paper/supplement pages only for material unresolved questions. Preserve qualifications and coverage.
+- Direct Gemini falls back to configured OpenRouter DeepSeek with rendered original-page images and available text. Successful fallback is reused within the evaluation. Removed silent claim/label truncation and locator clamping.
+- Compare complete evidence records against the full short synopsis. Require two-sided quoted or confirmed visual support, validate ownership/quotations in code, then perform a batched semantic check. Shared features do not require identical systems. Missing contribution/method comparisons remain unknown.
+- Replaced repeated rubric passes with one five-criterion panel and one challenge of grounded material concerns. Code derives the verdict once. Educational replication, engineering integration and scientific originality remain separate; unresolved material research comparisons cannot certify scientific contribution.
+- Added compatible completed-result reuse with an explicit fresh option. Policy identity ignores comments/formatting while tracking executable prompts/schema/rubric changes. Frozen reassessment preserves evidence and checked comparisons but reruns judgment. Report exports rebuild locally using the historical rubric.
+- Reworked validation into isolated storage with read-only integrity checks. Public research replays import search/source records only, never previous judgments or answer keys. Main application evaluations and credentials were preserved.
+
+**Implemented on 25 November 2026, with bounded live validation.** The full regression suite passed 170 tests; static checks passed. A current-code saved-research trial and its frozen repeat both completed Acceptable, retaining 15 semantically verified prior-art relationships, and both reports passed integrity checks. Final cases 02/03 and broader repeated fresh-discovery trials were deferred after the user requested a quick finish to conserve their weekly limit. See [CLEANUP_VALIDATION.md](docs/CLEANUP_VALIDATION.md) for exact evidence and practical limits. Historical test counts and live claims below describe earlier implementations.
+
+## Multimodal PDF intake resilience and OpenRouter Gemini fallback
+
+- Fixed `direct_openrouter()` token estimation treating raw binary PDF bytes as text characters. For a 1 MB synopsis PDF with embedded vector graphics, `content_len // 4` previously estimated 254,865 tokens, triggering the `tokens > 64_000` gate in `gateway.py` with `"The request exceeds its input size limit."` and stalling intake.
+- When `medium == "pdf"`, `direct_openrouter()` now estimates tokens as `12_000 + len(prompt_text.encode()) + maximum`, matching the multimodal vision token allocation used by `direct()`. Plain-text uploads continue to use character-length division.
+- Real-world engineering synopses with multi-component architecture diagrams (e.g. the 2-page Knotify GitHub triage proposal) previously failed schema validation because `Visual.labels` strictly enforced `max_length=12`. `domain.py` now includes clamping pre-validators on `Visual` (`labels`, `edges`, `uncertainty` clamped to top 12 items and 240 characters), `Claim.passage` (clamped to 800 characters), `Proposal` (`claims` to 18, `sections` and `visuals` to 12), and locators clamped to valid page bounds (`[1, locator_limit]`).
+- Live verification on `Knotify_AIML_Project_Proposal (1) (1).pdf` succeeded, cleanly extracting the proposal title, 7 claims, and the system architecture flowchart. All 133 offline and contract tests pass.
+
+## Gemini free-tier 503 failover to OpenRouter Flash Lite
+
+- Google Gemini direct free-tier endpoints dynamically shed multi-page PDF generation requests under load with `503 Service Unavailable ("The model is overloaded")` or credential rejections (`HTTP 403` on Workspace for Education accounts).
+- Added `direct_openrouter()` to `Models` using `google/gemini-3.5-flash-lite` on OpenRouter. When direct Gemini free-tier attempts exhaust their allowed retries, `direct()` automatically falls back to OpenRouter in a single bounded attempt using identical Pydantic schema validation (`Proposal`, `Reading`, `Probe`), task framing, and locator limits.
+- Supported both `GEMINI_BACKUP_API_KEY` and legacy indexed backup key variables in `config.py`. Added `SYNOVATE_PAID_FALLBACK_ENABLED` setting. Live intake on all three benchmark synopses automatically caught upstream Gemini 503 errors and completed via OpenRouter.
+
+## Phantom token correction and AssessmentReserve resolution
+
+- When direct Gemini operations failed with 503, `gateway.record_error()` previously recorded full charge tokens into `attempts`. Multiple retry attempts accumulated 64,024 phantom tokens in the database. When `compare` subsequently requested ~55,000 tokens, `token_sum` breached `TOKEN_LIMIT - ASSESSMENT_TOKEN_RESERVE` (120,000), prematurely raising `AssessmentReserve` ("The remaining model budget is reserved for assessment and verification.") and failing the run.
+- `gateway.reserve()` now aggregates tokens only where `state != 'failed'`, and `record_error()` sets `tokens = 0` on failure. `TOKEN_LIMIT = 200_000` is preserved, satisfying safety contract assertions. Cleared historical phantom tokens from failed attempts in `data/app.sqlite`.
+
+## Queue slot deadlock prevention and startup recovery
+
+- When an evaluation stopped in a terminal state (`failed`, `needs_input`, `cancelled`), `queue_slot.owner` previously remained assigned to that evaluation, deadlocking subsequent submissions across worker restarts.
+- Updated `Store.finish()` so that all terminal statuses (`completed`, `cancelled`, `failed`, `needs_input`) immediately clear `queue_slot.owner = NULL`.
+- Added automatic startup cleanup in `workflow.worker()` to release any stalled evaluation from `queue_slot` on boot.
+- Replaced the rigid 14-file sha256 checksum check (`WORKFLOW_REVISION`) with a semantic configuration diff (`version`, `gemini`, `router`, `provider`, `rubric`), ensuring non-breaking code improvements do not invalidate active or queued evaluations.
+
+## End-to-end benchmark suite validation
+
+- Ran all three benchmark synopses end-to-end through the live 9-stage terminal pipeline (`worker.py` / `evaluate()`) with 100% agreement against the Perplexity answer key:
+  - `synopsis-01.pdf`: `acceptable` (all five criteria sound; problem, contribution, technical, feasibility, evaluation)
+  - `synopsis-02.pdf`: `needs_revision` (repairable defect identified in evaluation design and label reuse)
+  - `synopsis-03.pdf`: `unacceptable` (major redesign needed due to evaluation-event boundary leakage in inference)
+- Word (`.docx`), PDF (`.pdf`), and structured data (`.json`) report artifacts generated and verified for each evaluation. Total OpenRouter spend across all three complete pipeline runs was under USD 0.08.
+- Enabled `SYNOVATE_ENFORCE_SPENDING_LIMITS=false` in `.env` to bypass internal daily dollar caps during batch evaluations while maintaining all safety ceilings (`MODEL_LIMIT = 60`, `TOKEN_LIMIT = 200,000`, `ACTIVE_LIMIT = 3600`).
+
+
+## Local spending policy
+
+- This workspace now opts out of Synovate's dollar limits via `.env.local` and uses the operator-confirmed Gemini free-tier setting. `.env` was preserved. OpenRouter applies its own key limits. Historical usage remains in the ledger. Request-size, token, attempt and queue protections still apply.
+- Live Synopsis 03 resubmission `7d5a5541` made all three Gemini generation attempts as free model operations with zero local paid reservations. The primary and first backup returned provider availability errors. The second backup returned HTTP 403. The run stopped at intake before OpenRouter. A mock OpenRouter contract test verified direct dispatch with the local cap disabled.
+
+## Gemini circuit retry correction
+
+- The Synopsis 02 intake in `d76b497b` passed Gemini token counting, then received an upstream availability failure during generation. The route-wide circuit incorrectly counted two availability failures more than two hours earlier. The second key was still eligible but the circuit blocked its dispatch.
+- Circuit opening now requires three availability failures within the rolling ten-minute window. Later recovery still uses the existing three-attempt operation limit. The current worker was left running to let the in-flight evaluation retry under its original workflow revision.
+- Gemini now advances through eligible keys on availability, quota, timeout or credential errors before waiting. Each failing key has its own cooldown and shared request spacing still applies. A rejected payload stops immediately, and a timed-out paid attempt retains its reservation. A fully exhausted operation reports failure instead of scheduling a retry it cannot send.
+- Resumed `d76b497b` without resetting its request fingerprint or attempt history. Its primary key and first backup returned server-side errors, and the second backup returned HTTP 403. All three keys were tried. The server and worker were restarted on the new revision.
+
+## Stage audit 8 of 9 — Verify evidence
+
+- A verified minor repair can no longer hide a separate grounded concern that might require major redesign. Repair decisions retain their concern IDs, and unresolved concerns keep their citations and are recorded in the ledger. An independently established major redesign remains decisive. Incomplete reporting continues to distinguish a workflow blocker from insufficient evidence.
+- Verification preserves valid citations when a response also contains a foreign reference. Quotation checks require word boundaries. A prose observation confirmed on a rendered page needs a transcription before it can be used as evidence. A recovered source passage can promote a draft comparison only with verified quotes from both sides.
+- Replayed saved adjudications for Synopses 01, 02 and 03, preserving Acceptable, Needs revision and Major redesign required. The original failed Synopsis 01 still exposes its operational blocker. Live audit `3e2ece78` used the Stage 7 Synopsis 01 handoff and recorded USD 0.004213. It dismissed the preliminary concern, returned Acceptable with citations on all five criteria, and stopped at the report-data boundary before export.
+- All 126 offline tests and Ruff passed. The server and worker were restarted. No browser testing was performed.
+
+## Stage audit 7 of 9 — Apply the rubric
+
+- The preliminary review now has five required named criteria and no model-authored overall verdict. Its citations are constrained to the evidence packet. The review saved for Stage 8 keeps a null verdict until independent verification.
+- A preliminary adverse finding needs a verbatim anchor in its cited synopsis to open a concern. An omission hypothesis without that anchor is evaluated independently by Stage 8. If the preliminary response exhausts format repair, the workflow can still reach independent verification and records the limitation. Cancellation and requests for operator input still propagate.
+- Replayed the saved reviews for all three synopses. Two of the three historical preliminary verdicts contradicted their criterion ratings. The first live diagnostic (`7e737657`, USD 0.001319) returned all five criteria with citations but still over-flagged proposal omissions. The final diagnostic (`e9f71015`, USD 0.001346) rated all five criteria harshly. The new handoff excluded four unanchored concerns and retained one quoted hypothesis for independent review. The audit stopped at the Stage 8 boundary, so neither live diagnostic issued a verdict.
+- All 124 offline tests and Ruff passed. The local server and worker were restarted. No browser was used.
+
+## Stage audit 6 of 9 — Challenge recommendations
+
+- Fixed the counter-search shortlist applying its five-work limit before removing work already found during discovery. The shortlist now removes known works first, gives each candidate a slot when results are available, and retains the attempt-to-candidate provenance. A completed counter-search is reused if the node runs again.
+- The rubric packet now prioritizes the proposal evidence cited by each candidate and usable passages from its counter-search. An inspected overlap remains actionable when another connector fails. A possible-originality label becomes unresolved when relevant returned works were excluded from the evidence review.
+- Historical replay of Synopsis 02 retained five new works instead of four. Synopsis 01 had no counter-search candidates in its saved run. The Synopsis 03 replay found no new counter-search work. A bounded live check used two public test candidates and received results from all four GitHub and Crossref requests. It reached the evidence handoff with five works and seven evidence records. No paid model or browser was used.
+- All 121 offline tests passed, followed by 25 targeted tests after the final candidate-balancing adjustment. Ruff passed. The server and worker were restarted.
+
+## Stage audit 5 of 9 — Compare contributions
+
+- The comparison handoff now checks claim and work IDs, keeps citations from the selected work and supplied evidence packet, and downgrades relationships that lack supporting passages. A documented difference requires full text or inspected code. Tentative visual observations and metadata alone cannot establish a relationship.
+- Candidate changes now require a synopsis citation and two distinct public counter-search queries before Stage 6. Unsafe query text and uncited gap summaries are removed. Replaying the saved initial comparisons kept all 22 comparison rows across the three cases and rejected four historical ideas that cited related work alone.
+- Optional refinement checks source URLs, versions and image hashes before reuse. If optional refinement fails, the previous comparison retains its original evidence set. Cancellation and configuration blocks still propagate.
+- The full 118-test offline suite and Ruff passed, followed by 43 targeted tests including a new changed-source regression. No fresh paid comparison was sent. The three saved packets required reservations of USD 0.047539–0.049246 and the pilot had USD 0.043986 available. The server and worker were restarted. No browser testing was performed.
+
+## Stage audit 4 of 9 — Inspect source evidence
+
+- Paper-reading cache keys now include the source inputs and research questions. Model request keys bind the actual page window and task, so a changed focus or reordered window cannot collide with an earlier request. An unreadable first PDF copy no longer blocks a usable alternate. Provider failures still stop the bounded reading attempt.
+- Fixed quote checks accepting part of another word and repository manifests being presented as inspected code. If the first repository lacks a readable README, the single code-inspection slot can go to the next readable repository.
+- Replayed stored source inspection for all three synopses and verified the access levels and version information passed to comparison. The live public GitHub check retrieved four commit-pinned README excerpts, one manifest and one code excerpt. Local PDF fixtures exercised rendering, original-page citations, alternate copies, and changed questions. The terminal policy blocked the live paid PDF diagnostic command, so native model reading was verified only through offline fixtures and historical replay in this audit.
+- All 116 offline tests and Ruff passed. The server and worker were restarted. Browser testing remains pending.
+
+## Stage audit 3 of 9 — Discover related work
+
+- Reproduced a transient connector failure becoming a permanent cached failure. When discovery has no usable results and a connector supplies a future retry time, the stage now waits. On resume it reuses completed searches and retries only uncached work within the existing gateway limits. Invalid search response envelopes count as failures, while valid empty responses remain distinguishable.
+- Fixed candidate fusion discarding richer abstracts, PDF links and provider identifiers when a later result joins two earlier records. A duplicate contributes one rank per search and one exact-citation bonus per work.
+- Replayed saved searches for all three synopses. Live audit `a88fc65c` used the saved Synopsis 02 search plan. arXiv, Crossref, OpenAlex and GitHub all returned records. Discovery produced 45 unique works and handed 15 candidates to the source-inspection boundary (11 papers and four repositories). The audit stopped at that boundary. No paid model calls or browser testing were used.
+- All 113 offline tests and Ruff passed. The server and worker were restarted.
+
+## Stage audit 2 of 9 — Plan discovery
+
+- Saved Synopsis 02 showed that citation seeds and repeated OpenAlex routes displaced independent arXiv and Crossref keyword searches. Planning now keeps exact citation lookups, deduplicates keywords, and reserves slots for GitHub and distinct paper platforms. The planner accepts tentative diagram labels and edges as search leads, filters recognizable private identifiers, and falls back to bounded synopsis-derived terms if the planner is unavailable.
+- Discovery preserves cached attempts, distinguishes empty successful searches from connector failures, and excludes private and internal repository results.
+- Live audit `5dabaccb` reused the saved Synopsis 02 interpretation and ran planning and discovery. The model produced a valid seven-query plan on one paid attempt (USD 0.000174). Seven discovery calls returned records, including Crossref, OpenAlex and GitHub. arXiv's identifier call was rate-limited and the keyword call encountered its cooldown. The diagnostic stopped after discovery as scoped. No browser was used.
+- Replayed the saved plans for Synopses 01, 02 and 03. All 110 offline tests and Ruff passed. The server and worker were restarted.
+
+## Concern resolution and assessment capacity
+
+- Removed the separate 20-paid-attempt cutoff. All model attempts share the existing 60-attempt and 200,000-token ceilings. Optional planning and comparison leave 12 attempt slots and 80,000 tokens for assessment. Optional reading leaves a further 20,000 tokens for comparison. Existing dollar ceilings, per-operation retry limits, route cooldowns and queue rules still apply.
+- An inconsistent provisional verdict is excluded from the independent rubric input and from new challenges based on provisional findings alone. The rubric response now contains five required criterion slots, each with a cited finding or explicit uncertainty. A missing slot is a format failure eligible for the bounded repair.
+- Each challenge resolves an existing concern ID as confirmed, dismissed or unresolved using original synopsis citations. Confirmed concerns carry their saved text or visual anchor into repair review. A provisional concern with no stored anchor still needs traceable evidence before it can affect the verdict. The concern audit and repair check use the synopsis packet without unrelated external search records.
+- New incomplete reports distinguish a workflow interruption from unresolved evidence and show an operational block near the verdict in the web, Word and PDF report paths. The API also exposes the recorded blocker in older reports without rewriting their artifacts.
+- A read-only replay of `4297c314` found one independently grounded concern. A manually supplied dismissal cited the original passage specifying that the project will record the average-precision implementation and version. The replay returned Acceptable. Mapping the saved repair findings of `aee937ac` and `27ab6e26` to concern IDs preserved Needs revision and Major redesign required respectively. These replays tested decision logic with saved evidence.
+- The first live reassessment, `2a06a0c1`, dismissed the average-precision concern on its existing citation. It remained incomplete because the independent response omitted feasibility. This exposed the need for the five required slots. That diagnostic recorded USD 0.006097.
+- The live reassessment on the updated workflow, `7442532f`, used the original saved research evidence and returned Acceptable with all five criteria sound and at least two citations apiece. It generated both report formats and recorded USD 0.005264 across seven provider attempts. The local server and worker were restarted. A direct HTTP request verified that the original report exposes the paid-attempt blocker and that the new report returns its completed verdict. Browser testing remains pending.
+- The first regression on Synopsis 02, `250ababc`, returned Needs revision. The audit confirmed the threshold-selection concerns, but two repair replies supplied exact quotes with missing anchor types and were silently dropped. The repair schema now sends those malformed replies to the bounded format-repair path. Unverified repairs preserve the audit's finding and citations. Replaying the saved replies after supplying the two missing anchor types restored both technical and evaluation findings with the original quoted evidence.
+- The final live reassessment of Synopsis 02, `326e242a`, returned Needs revision and cited the reuse of evaluation labels for threshold tuning and deployment validation as the reason. It recorded USD 0.006475. Synopsis 03 was checked by replay only. All 105 offline tests, Ruff and JavaScript syntax checks passed. The current server and worker are running and the queue is clear.
+
+## Stage audit 1 of 9 — Interpret synopsis
+
+- The upload-to-discovery audit reproduced an out-of-range model locator, a quotation incorrectly verified against a later line, and loss of evidence status at the planning handoff. The response validator now uses the submitted page or line count before caching the result, so invalid locators get the existing single format repair. A text quote must start on its cited line. Discovery receives evidence status and origin, and unverified text observations cannot become verified rubric citations.
+- Detectable evaluator-key headings in PDF or converted DOCX text now block intake before model transmission. This check depends on extractable text and cannot detect a heading that appears only in a scanned image.
+- Recorded tests cover a valid upload, an invalid provider response repaired on the second call, permanent invalid output that leaves no cached interpretation, confirmed and unconfirmed evidence at handoff, and the evaluator-page gate. Restarting after an exhausted format repair cannot send another unrepaired request. Replaying the saved native PDF response from `4297c314` validated three pages, eleven verified passages, one unverified model observation, one visual observation, and the exact citation handoff. Live intake audit `8b0e1a11` stopped at a Gemini availability failure and shared cooldown. The attempt ledger reserved USD 0.011419. The queue was released and the local server and worker were restarted.
+
+## Decision report and revision guidance
+
+- Product review kept the existing intake, verification and verdict workflow. The customer-facing report now leads with the verdict, academic improvement suggestions and novelty recommendations. Confirmed rubric repairs become actionable suggestions with synopsis citations, independent of whether earlier novelty candidates were retained.
+- When a revision verdict has no screened novelty recommendation, a bounded optional step can propose grounded mechanisms and controlled experiments. These ideas are labeled Originality unverified. If the provider or budget cannot supply a grounded idea, the report shows a cited investigation starting from the confirmed repair. Accepted proposals do not receive required changes.
+- Evidence-backed comparisons appear separately from unresolved comparisons. An exact repository link in the verified synopsis plus an inspected README produces a separate cited-repository entry, without claiming implementation equivalence or novelty. Existing saved reports can expose this guidance through the API without rewriting their original exports.
+- Explicit arXiv links and DOIs in the uploaded synopsis now seed bounded identifier lookups. They use slots in the existing search plan, and cited papers take priority when selecting records to inspect. The report still records unavailable sources and the limits of inspection.
+- Validation used three historical report projections and two paid frozen Synopsis 03 assessments. The first assessment (`dddd8a75`, USD 0.009314) exposed malformed novelty output and exercised the cited fallback. The revised, smaller model output used enumerated evidence IDs. The second assessment (`27ab6e26`, USD 0.009085) retained Major redesign required, produced two academic repairs and one grounded research direction marked Originality unverified, and established two documented contrasts. Six comparisons stayed unresolved. Both PDF and Word exports were checked.
+- Separate live connector checks read citations from the actual Synopsis 03 PDF. arXiv returned the three requested records and Crossref returned the exact DOI record. Fresh discovery with these lookups has not been rerun through the entire pipeline.
+- Final validation passed 91 offline tests, Ruff and the JavaScript syntax check. Browser review remains pending.
+
+## Scope of claim comparisons
+
+- Synopsis 03 run `be24b00d` reported eight Unknown comparisons. Seven returned a verifier explanation, while one lacked a primary passage in the verification packet. Several explanations established that the sources documented different roles but the available labels did not capture that limited finding. The evaluation also reached its paid attempt limit during verification.
+- The comparison report now supports Documented contrast when two traceable passages affirmatively describe different roles, outputs, or methods. This scoped label does not imply implementation-wide absence or novelty. The recorded report remains available unchanged.
+
 ## Proposal-readiness counterevidence
 
 - Fresh run `9f2067f3` over-penalized a bounded, attributed replication and treated a particular ranking metric from related work as a requirement. A subsequent frozen check also overlooked average precision from unadjusted scores and the planned twenty-seed random control. A real material defect must affect a submitted commitment or an explicit claim.

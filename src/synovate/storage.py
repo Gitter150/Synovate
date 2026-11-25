@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 import tempfile
@@ -9,6 +10,8 @@ from pathlib import Path
 from uuid import uuid4
 
 from .config import Blocked
+
+LOG = logging.getLogger(__name__)
 
 
 def digest(raw):
@@ -47,6 +50,8 @@ class Store:
             if db.execute("PRAGMA user_version").fetchone()[0] == 0:
                 migration = Path(__file__).with_name("migrations") / "001.sql"
                 db.executescript("BEGIN IMMEDIATE;\n" + migration.read_text() + "\nCOMMIT;")
+            db.execute("CREATE TABLE IF NOT EXISTS submission_aliases (request_id TEXT PRIMARY KEY, "
+                       "evaluation TEXT NOT NULL REFERENCES evaluations(id))")
 
     @contextmanager
     def db(self, write=False):
@@ -61,9 +66,13 @@ class Store:
         finally:
             db.close()
 
-    def submit(self, request_id, filename, raw, extension, constraints, demo=False, *, seed=None, prepared=None):
+    def submit(self, request_id, filename, raw, extension, constraints, demo=False, *, seed=None, prepared=None,
+               reuse=False):
         with self.db(True) as db:
             prior = db.execute("SELECT * FROM evaluations WHERE request_id=?", (request_id,)).fetchone()
+            if prior is None:
+                prior = db.execute("SELECT e.* FROM evaluations e JOIN submission_aliases a ON a.evaluation=e.id "
+                                   "WHERE a.request_id=?", (request_id,)).fetchone()
             if prior:
                 if (prior["sha256"], prior["constraints"], prior["demo"]) != (
                     digest(raw),
@@ -72,6 +81,21 @@ class Store:
                 ):
                     raise ValueError("This submission ID already belongs to a different upload.")
                 return prior["id"]
+            if reuse and not demo and seed is None:
+                compatible = self.settings.snapshot()
+                compatible.pop("workflow_sha256", None)
+                for candidate in db.execute(
+                    "SELECT id,config FROM evaluations WHERE sha256=? AND constraints=? AND demo=0 "
+                    "AND extension=? AND status='completed' ORDER BY created DESC",
+                    (digest(raw), constraints, extension),
+                ):
+                    previous = json.loads(candidate["config"])
+                    previous.pop("workflow_sha256", None)
+                    report = db.execute("SELECT output FROM operations WHERE evaluation=? AND name='report'",
+                                        (candidate["id"],)).fetchone()
+                    if previous == compatible and report and json.loads(report[0]).get("assessment_status") == "complete":
+                        db.execute("INSERT INTO submission_aliases VALUES(?,?)", (request_id, candidate["id"]))
+                        return candidate["id"]
             evaluation = uuid4().hex
             atomic(self.root / "submissions" / evaluation / f"input.{extension}", raw)
             now = time.time()
@@ -125,6 +149,22 @@ class Store:
             ).fetchone()
         return None if row is None else json.loads(row[0])
 
+    def retry_cycle(self, evaluation):
+        # A human Resume authorizes another bounded retry cycle. Worker restarts do not.
+        with self.db() as db:
+            return db.execute("SELECT COUNT(*) FROM actions WHERE evaluation=? AND action='resume' AND applied=1",
+                              (evaluation,)).fetchone()[0]
+
+    def revise_discovery(self, evaluation, operation, output):
+        """Refresh a failed discovery snapshot on explicit Resume; retain its old revision."""
+        cycle = self.retry_cycle(evaluation)
+        previous = self.result(evaluation, operation)
+        if previous is not None:
+            self.save(evaluation, f"previous:{operation}:retry:{cycle}", previous)
+        with self.db(True) as db:
+            db.execute("INSERT OR REPLACE INTO operations VALUES(?,?,?)",
+                       (evaluation, operation, json.dumps(output, ensure_ascii=False)))
+
     def bind_request(self, evaluation, operation, provenance):
         key = f"request:{operation}"
         with self.db(True) as db:
@@ -146,6 +186,13 @@ class Store:
 
     def save(self, evaluation, operation, output, attempt=None, cost=None, actual_tokens=None):
         with self.db(True) as db:
+            if operation.startswith("search:") and isinstance(output, dict) and output.get("status") == "success":
+                db.execute("INSERT OR IGNORE INTO operations SELECT evaluation,'previous:'||name||':failed',output "
+                           "FROM operations WHERE evaluation=? AND name=? AND json_extract(output,'$.status')='failed'",
+                           (evaluation, operation))
+                db.execute("UPDATE operations SET output=? WHERE evaluation=? AND name=? "
+                           "AND json_extract(output,'$.status')='failed'",
+                           (json.dumps(output, ensure_ascii=False), evaluation, operation))
             db.execute(
                 "INSERT INTO operations VALUES(?,?,?) ON CONFLICT DO NOTHING",
                 (evaluation, operation, json.dumps(output, ensure_ascii=False)),
@@ -163,6 +210,12 @@ class Store:
                 "INSERT OR REPLACE INTO operations VALUES(?,?,?)",
                 (evaluation, "partial", json.dumps(output, ensure_ascii=False)),
             )
+
+    def progress(self, evaluation, output):
+        with self.db(True) as db:
+            db.execute("INSERT OR REPLACE INTO operations VALUES(?,?,?)",
+                       (evaluation, "reading_progress", json.dumps(output)))
+            db.execute("UPDATE evaluations SET updated=? WHERE id=?", (time.time(), evaluation))
 
     def request(self, evaluation, action):
         self.get(evaluation)
@@ -205,9 +258,8 @@ class Store:
                 )
             if action == "resume" and blocked and not deferred:
                 db.execute(
-                    """UPDATE evaluations SET status='running',updated=?
-                              WHERE id=? AND id=(SELECT owner FROM queue_slot WHERE id=1)""",
-                    (now, evaluation),
+                    "UPDATE evaluations SET status='queued',error=NULL,retry_at=0,position=?,updated=? WHERE id=?",
+                    (now, now, evaluation),
                 )
             if action == "rebuild_reports" and status == "completed":
                 db.execute(
@@ -222,10 +274,16 @@ class Store:
             self.apply_actions(db)
             owner = db.execute("SELECT owner FROM queue_slot WHERE id=1").fetchone()[0]
             if owner:
-                request_id = db.execute(
-                    "SELECT request_id FROM evaluations WHERE id=?", (owner,)
-                ).fetchone()[0]
-                if request_id.startswith(("audit:", "smoke-")):
+                owner_row = db.execute(
+                    "SELECT request_id, status FROM evaluations WHERE id=?", (owner,)
+                ).fetchone()
+                if not owner_row or owner_row["status"] in ("failed", "needs_input", "completed", "cancelled"):
+                    db.execute("UPDATE queue_slot SET owner=NULL WHERE id=1")
+                    owner = None
+                elif owner_row["status"] == "waiting_retry":
+                    db.execute("UPDATE queue_slot SET owner=NULL WHERE id=1")
+                    owner = None
+                elif owner_row["request_id"].startswith(("audit:", "smoke-")):
                     # The worker owns the OS lock, so no maintenance command remains active.
                     db.execute(
                         "UPDATE evaluations SET status='cancelled',updated=? WHERE id=?", (now, owner)
@@ -234,17 +292,17 @@ class Store:
                     owner = None
             if not owner:
                 row = db.execute(
-                    """SELECT id FROM evaluations WHERE status='queued' AND request_id NOT LIKE 'audit:%'
-                       AND request_id NOT LIKE 'smoke-%' ORDER BY position,id LIMIT 1"""
+                    """SELECT id FROM evaluations WHERE deferred=0 AND
+                       (status='queued' OR (status='waiting_retry' AND retry_at>0 AND retry_at<=?))
+                       AND request_id NOT LIKE 'audit:%' AND request_id NOT LIKE 'smoke-%'
+                       ORDER BY position,id LIMIT 1""", (now,)
                 ).fetchone()
                 if not row:
                     return None
                 owner = row[0]
                 db.execute("UPDATE queue_slot SET owner=? WHERE id=1", (owner,))
             row = db.execute("SELECT status,retry_at FROM evaluations WHERE id=?", (owner,)).fetchone()
-            if row["status"] in ("failed", "needs_input") or (
-                row["status"] == "waiting_retry" and (not row["retry_at"] or row["retry_at"] > now)
-            ):
+            if row["status"] == "waiting_retry" and (not row["retry_at"] or row["retry_at"] > now):
                 return None
             db.execute(
                 "UPDATE evaluations SET status='running',error=NULL,updated=? WHERE id=?", (now, owner)
@@ -280,7 +338,7 @@ class Store:
                           WHERE id=? AND status<>'cancelled'""",
                 (status, message, retry_at, time.time(), evaluation),
             )
-            if status in ("completed", "cancelled"):
+            if status in ("completed", "cancelled", "failed", "needs_input", "waiting_retry"):
                 db.execute("UPDATE queue_slot SET owner=NULL WHERE owner=?", (evaluation,))
 
     def verified(self, name, value=None):

@@ -2,7 +2,7 @@ import ipaddress
 import json
 import socket
 import time
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 
@@ -10,7 +10,7 @@ from .gateway import ProviderError, retry_seconds
 from .router_stream import RouterStream
 
 TIMEOUT = 22
-GENERATION_TIMEOUT = 60
+GENERATION_TIMEOUT = 300
 MAX_RESPONSE = 3 * 1024 * 1024
 PUBLIC_HOSTS = {
     "generativelanguage.googleapis.com",
@@ -38,16 +38,23 @@ class Transport:
         )
 
     def call(
-        self, method, url, *, mode="json", limit=MAX_RESPONSE, generation=False, generation_timeout=None, **kwargs
+        self, method, url, *, mode="json", limit=MAX_RESPONSE, generation=False, generation_timeout=None,
+        public_pdf=False, redirects=3, **kwargs
     ):
         address = urlsplit(url)
         if (
             address.scheme != "https"
-            or address.hostname not in PUBLIC_HOSTS
+            or (address.hostname not in PUBLIC_HOSTS and not public_pdf)
             or address.username
             or address.password
             or address.port not in (None, 443)
         ):
+            raise ProviderError("unapproved_destination")
+        try:
+            numeric = ipaddress.ip_address(address.hostname)
+        except ValueError:
+            numeric = None
+        if numeric is not None and not numeric.is_global:
             raise ProviderError("unapproved_destination")
         timeout = (generation_timeout or GENERATION_TIMEOUT) if generation else TIMEOUT
         deadline = time.monotonic() + timeout
@@ -65,6 +72,10 @@ class Transport:
             with self.client.stream(method, url, **kwargs) as response:
                 received_headers = True
                 if response.is_redirect:
+                    if public_pdf and redirects > 0:
+                        forwarded = {key: value for key, value in kwargs.items() if key != "headers"}
+                        return self.call(method, urljoin(url, response.headers.get("Location", "")), mode=mode,
+                                         limit=limit, public_pdf=True, redirects=redirects - 1, **forwarded)
                     raise ProviderError("unexpected_redirect")
                 status = response.status_code
                 if (
@@ -130,7 +141,8 @@ class Transport:
         if status == 429:
             raise ProviderError("quota", delay=delay)
         if status >= 500:
-            raise ProviderError("temporary_service", retry=True, switch=True, delay=delay)
+            raise ProviderError("temporary_service", retry=True, switch=True, delay=delay,
+                                detail=f"HTTP {status}")
         if status == 401 or (status == 400 and b"API_KEY_INVALID" in data):
             raise ProviderError("invalid_credential", retry=True, switch=True, delay=delay, cost=0)
         if status == 400:

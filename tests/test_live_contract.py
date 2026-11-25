@@ -1,211 +1,114 @@
-"""Recorded API shapes exercise the real workflow with no network."""
-
+"""Exercise the real adapters, graph, API and exports with provider-shaped responses."""
 import json
 from uuid import uuid4
 
 import httpx
 from fastapi.testclient import TestClient
 
+from synovate import domain
 from synovate.api import create_app
 from synovate.config import Settings
 from synovate.demo import DEMO_TEXT, DemoModels
-from synovate.domain import (
-    Analysis,
-    AssertionVerification,
-    ComparisonVerification,
-    CounterevidenceAudit,
-    DefectCheck,
-    Proposal,
-    Review,
-    RubricVerification,
-)
-from synovate.models import Models
 from synovate.storage import Store
 from synovate.transport import Transport
 from synovate.workflow import worker
 
 
-def test_uploaded_synopsis_through_real_adapters_with_recorded_responses(tmp_path):
-    settings = Settings(
-        tmp_path,
-        {
-            "OPENROUTER_API_KEY": "offline-router",
-            "GEMINI_API_KEY": "offline-gemini",
-            "SYNOVATE_GEMINI_FREE_CONFIRMED": "true",
-        },
-    )
+def test_uploaded_synopsis_through_real_adapters_with_recorded_responses(tmp_path, monkeypatch):
+    settings = Settings(tmp_path, {"OPENROUTER_API_KEY": "offline-router", "GEMINI_API_KEY": "offline-gemini",
+                                    "SYNOVATE_GEMINI_FREE_CONFIRMED": "true"})
     store = Store(settings)
     fixture = DemoModels()
     client = TestClient(create_app(settings), base_url="http://127.0.0.1")
-    upload = client.post(
-        "/api/evaluations",
-        data={"request_id": uuid4().hex},
-        files={"file": ("scheduler.txt", DEMO_TEXT.encode(), "text/plain")},
-    )
-    assert upload.status_code == 201
-    run = upload.json()["id"]
-    calls = []
-    analysis_responses = 0
-
+    response = client.post("/api/evaluations", data={"request_id": uuid4().hex},
+        files={"file": ("scheduler.txt", DEMO_TEXT.encode(), "text/plain")})
+    assert response.status_code == 201
+    run = response.json()["id"]
+    calls, schemas = [], []
+    first_comparison = True
     def respond(req):
-        nonlocal analysis_responses
-        host, path = req.url.host, req.url.path
-        calls.append((req.method, host, path))
+        nonlocal first_comparison
+        host = req.url.host
+        calls.append((req.method, host))
         if host == "generativelanguage.googleapis.com":
-            assert req.headers["x-goog-api-key"] == "offline-gemini"
-            data = fixture.direct(run, "intake", Proposal, "", "text", "")
-            return httpx.Response(
-                200, json={"candidates": [{"content": {"parts": [{"text": json.dumps(data)}]}}]}
-            )
-        if host == "openrouter.ai" and path.endswith("/key"):
-            return httpx.Response(
-                200, json={"data": {"limit": 1, "limit_remaining": 1, "limit_reset": None}}
-            )
+            assert req.url.path.endswith(":generateContent")
+            data = fixture.direct(run, "intake", domain.Proposal, "", "text", "")
+            return httpx.Response(200, json={"candidates": [{"finishReason": "STOP", "content": {
+                "parts": [{"text": json.dumps(data)}]}}]})
         if host == "openrouter.ai":
+            assert req.method == "POST"
             body = json.loads(req.content)
-            assert body["stream"] is True
-            assert body["provider"]["allow_fallbacks"] is False
-            assert not any(key in body for key in ("tools", "plugins"))
-            schema = body["response_format"]["json_schema"]["name"]
-            inputs = body["messages"][1]["content"][0]["text"].split("INPUT DATA (JSON):\n")[1]
-            records = json.loads(inputs)
-            definitions = body["response_format"]["json_schema"]["schema"]["$defs"]
-            if schema == "Plan":
-                assert body["reasoning"] == {"enabled": False}
-                assert body["max_tokens"] == 2048
-                result = {"queries": [{"source": "crossref", "terms": "scheduling using queue aging"}]}
+            assert body["provider"]["allow_fallbacks"] is True
+            assert "max_price" not in body["provider"] and "only" not in body["provider"]
+            assert body["temperature"] == 0
+            name = body["response_format"]["json_schema"]["name"]
+            prompt_contract = json.loads(body["messages"][0]["content"].split("OUTPUT JSON SCHEMA:\n")[1])
+            assert prompt_contract["type"] == "object"
+            if name == "AssertionVerification":
+                assert "findings" in prompt_contract["properties"]
+            schemas.append(name)
+            records = json.loads(body["messages"][1]["content"][0]["text"].split("INPUT DATA (JSON):\n")[1])
+            claims = records.get("proposal") or records.get("claims") or []
+            active_run = claims[0]["id"].split(":", 1)[0] if isinstance(claims, list) and claims else run
+            if name == "ReadingShortlist":
+                data = {"selected": [{"work": records["works"][0]["id"],
+                    "claims": [records["proposal"][0]["id"]], "reason": "Related scheduling mechanism"}]}
             else:
-                comparison_first_attempt = schema == "Analysis" and analysis_responses == 0
-                expected_reasoning = (
-                    {"effort": "low", "exclude": True} if comparison_first_attempt else {"enabled": False}
-                )
-                assert body["reasoning"] == expected_reasoning
-                expected_maximum = 16_384 if schema == "Analysis" else 8192
-                assert body["max_tokens"] == expected_maximum
-                assert req.extensions["timeout"]["read"] == (150 if comparison_first_attempt else 60)
-                with store.db() as db:
-                    reservation = db.execute(
-                        "SELECT charge FROM attempts WHERE evaluation=? ORDER BY id DESC LIMIT 1",
-                        (run,),
-                    ).fetchone()
-                assert reservation["charge"] >= 2 * expected_maximum
-                result = fixture.reason(
-                    run,
-                    schema,
-                    {"Analysis": Analysis, "Review": Review, "RubricVerification": RubricVerification,
-                     "AssertionVerification": AssertionVerification,
-                     "ComparisonVerification": ComparisonVerification,
-                     "CounterevidenceAudit": CounterevidenceAudit,
-                     "DefectCheck": DefectCheck}[schema],
-                    "",
-                    records,
-                )
-                if schema == "Analysis":
-                    fields = definitions["Comparison"]["properties"]
-                    assert fields["claim"]["enum"] == [row["id"] for row in records["proposal"]]
-                    assert fields["work"]["enum"] == [row["id"] for row in records["works"]]
-                    assert fields["evidence"]["items"]["enum"] == [row["id"] for row in records["evidence"]]
-                    result["follow_up"] = [
-                        {"source": "crossref", "terms": "older queue starvation terminology"}
-                    ]
-                if schema == "AssertionVerification":
-                    values = definitions["Support"]["properties"]["assertion"]["enum"]
-                    assert values == [row["id"] for row in records["assertions"]]
-                    assert all(row["type"] != "comparison" for row in records["assertions"])
-                if schema == "ComparisonVerification":
-                    fields = definitions["CheckedComparison"]["properties"]
-                    assert fields["assertion"]["enum"] == [row["id"] for row in records["assertions"]]
-                    assert fields["evidence"]["items"]["enum"] == [row["id"] for row in records["evidence"]]
-                if schema == "RubricVerification":
-                    evidence_ids = definitions["ResolvedCriterion"]["properties"]["synopsis_evidence"]["items"]["enum"]
-                    assert f"{run}:S1" in evidence_ids
-                    assert all(row["id"] in evidence_ids for row in records["synopsis_text"])
-                    # A contradictory approval cannot suppress the provisional evaluation defect.
-                    defect = result["defects"].pop()
-                    result["sound"].append({key: defect[key] for key in ("criterion", "reason", "synopsis_evidence")})
-                if schema == "DefectCheck":
-                    assert set(records["issues"]) == {"evaluation"}
-            content = json.dumps(result)
+                data = fixture.reason(active_run, name, getattr(domain, name), "", records)
+            if name == "PanelAssessment":
+                assert body["max_tokens"] == 16_384
+                assert "AssertionVerification" in schemas or store.result(active_run, "frozen_assessment")
+                assert records["comparisons"][0]["relationship"] == "partial_overlap"
+            if name == "MaterialChallenge":
+                assert records["evidence"] and records["synopsis_text"]
+            if name == "AssertionVerification" and all(r["type"] != "inference" for r in records["assertions"]):
+                contract = body["response_format"]["json_schema"]["schema"]
+                assert contract["properties"]["qualified_inferences"]["maxItems"] == 0
+                assert "enum" not in contract["$defs"]["QualifiedInference"]["properties"]["assertion"]
+            content = json.dumps(data)
             finish = "stop"
-            usage = {"cost": 0.002, "total_tokens": 321}
-            if schema == "Analysis":
-                analysis_responses += 1
-                if analysis_responses == 1:
-                    content = content[: len(content) // 2]
-                    finish = "length"
-                    usage = {
-                        "cost": 0.001,
-                        "total_tokens": 17_000,
-                        "completion_tokens": 16_384,
-                        "completion_tokens_details": {"reasoning_tokens": 16_000},
-                    }
-                else:
-                    retry = body["messages"][2]["content"]
-                    assert "output limit" in retry and "one short sentence" in retry
-            point = len(content) // 2
-            events = [
-                {"id": "gen-fixture", "choices": [{"delta": {"content": content[:point]}}]},
-                {"choices": [{"delta": {"content": content[point:]}, "finish_reason": finish}]},
-                {"usage": usage, "choices": []},
-            ]
-            return httpx.Response(
-                200,
-                headers={"Content-Type": "text/event-stream"},
-                content=(
-                    ": OPENROUTER PROCESSING\n\n"
-                    + "".join(f"data: {json.dumps(event)}\n\n" for event in events)
-                    + "data: [DONE]\n\n"
-                ).encode(),
-            )
+            if name == "Analysis" and first_comparison:
+                first_comparison = False
+                content, finish = content[:10], "length"
+            events = [{"id": "gen-fixture", "model": settings.router, "provider": "fixture-provider",
+                       "choices": [{"delta": {"content": content}, "finish_reason": finish}]},
+                      {"usage": {"cost": 0.002, "total_tokens": 321}, "choices": []}]
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=(
+                "".join("data: " + json.dumps(event) + "\n\n" for event in events) + "data: [DONE]\n\n").encode())
         if host == "api.crossref.org":
-            return httpx.Response(
-                200,
-                json={
-                    "message": {
-                        "items": [{"title": ["Queue aging"], "abstract": "Aging can reduce starvation."}]
-                    }
-                },
-            )
+            return httpx.Response(200, json={"message": {"items": [
+                {"title": ["Queue aging"], "abstract": "Aging can reduce starvation."}]}})
         if host == "api.github.com":
             return httpx.Response(200, json={"items": [], "incomplete_results": False})
-        raise AssertionError(f"Unexpected adapter call to {host}")
-
+        if host == "export.arxiv.org":
+            return httpx.Response(200, content=b'<feed xmlns="http://www.w3.org/2005/Atom"/>')
+        raise AssertionError(host)
+    from synovate.gateway import Gateway
+    monkeypatch.setattr(Gateway, "pace", lambda *_: None)
     transport = Transport(httpx.Client(transport=httpx.MockTransport(respond)))
-    models = Models(store, transport)
-    for route in ["gemini", "router"]:
-        store.verified(f"{route}_probe", models.signature(route))
     assert worker(store, once=True, transport=transport) == run
     result = client.get(f"/api/evaluations/{run}/report").json()
     assert result["assessment_status"] == "complete", result
-    assert result["demo"] is False
-    assert result["evidence"][0]["access"] == "abstract_only"
-    data = client.get(f"/api/evaluations/{run}").json()
-    assert data["usage"]["cost_microus"] == 17000
+    assert result["review"]["verdict"] == "needs_revision"
+    assert schemas.count("PanelAssessment") == 1 and schemas.count("MaterialChallenge") == 1
+    assert "RubricVerification" not in schemas and "CounterevidenceAudit" not in schemas
     with store.db() as db:
-        assert (
-            db.execute(
-                "SELECT SUM(tokens) FROM attempts WHERE evaluation=? AND route='router'", (run,)
-            ).fetchone()[0]
-            == 8 * 321 + 17_000
-        )
-        failed = db.execute(
-            "SELECT id,repair FROM attempts WHERE evaluation=? AND state='failed'", (run,)
-        ).fetchone()
-    assert failed["repair"] == 0
-    assert store.result(run, f"diagnostic:attempt:{failed['id']}") == {
-        "codes": ["output_limit"],
-        "finish_reason": "length",
-        "generation_id": "gen-fixture",
-        "output_tokens": 16_384,
-        "reasoning_tokens": 16_000,
-    }
-    assert data["status"] == "completed"
-    assert any(item["terms"] == "older queue starvation terminology" for item in result["searches"])
-    assert [name for method, name, _ in calls if method == "POST"].count("openrouter.ai") == 9
-    assert not any("offline-router" in str(value) for value in (result, data))
+        assert db.execute("SELECT SUM(charge) FROM attempts WHERE kind='paid'").fetchone()[0] == 2000 * len(schemas)
+        failed = db.execute("SELECT id FROM attempts WHERE state='failed'").fetchone()[0]
+    assert store.result(run, f"diagnostic:attempt:{failed}")["codes"] == ["output_limit"]
+    assert not any("offline-router" in str(value) for value in [result, client.get(f"/api/evaluations/{run}").json()])
+    assert all(client.get(f"/api/evaluations/{run}/downloads/{fmt}").status_code == 200 for fmt in ("pdf", "docx"))
     calls.clear()
-    (store.directory(run) / "report.pdf").write_bytes(b"damaged local artifact")
+    (store.directory(run) / "report.pdf").write_bytes(b"damaged artifact")
     store.request(run, "rebuild_reports")
     assert worker(store, once=True, transport=transport) == run
     assert client.get(f"/api/evaluations/{run}/downloads/pdf").status_code == 200
     assert not calls
+    # Frozen trials hold comparisons and source selection fixed as well as the extracted evidence.
+    from synovate.workflow import submit_frozen_assessment
+    schemas.clear()
+    frozen = submit_frozen_assessment(store, run, uuid4().hex)
+    assert worker(store, once=True, transport=transport) == frozen
+    assert store.get(frozen)["status"] == "completed"
+    assert "Analysis" not in schemas and "ComparisonVerification" not in schemas
+    assert schemas.count("PanelAssessment") == 1

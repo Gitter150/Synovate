@@ -1,3 +1,5 @@
+> Historical review. The implemented workflow 3 contract and current limitations are recorded in [PROTOTYPE_ARCHITECTURE.md](PROTOTYPE_ARCHITECTURE.md) and [IMPLEMENTATION_STATUS.md](../IMPLEMENTATION_STATUS.md). Its old cap/queue acceptance requirements are superseded.
+
 # Reliability review and proposed stabilization plan
 
 Reviewed 2026-11-22 against BUG_HISTORY.md, IMPLEMENTATION_STATUS.md, current source and tests. This is a code review and proposed plan, not an implemented fix. No browser, provider generation, credential inspection, production database mutation or worker restart was performed. The existing offline suite passed: 51 tests in 20.67 seconds. Three additional in-memory probes reproduced context omission, paper-observation truncation and repair-scope sensitivity.
