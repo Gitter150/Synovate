@@ -58,32 +58,43 @@ class PaperParticleSystem {
   resize() {
     this.W = this.canvas.width  = this.paperBuf.width  = this.textBuf.width  = window.innerWidth;
     this.H = this.canvas.height = this.paperBuf.height = this.textBuf.height = window.innerHeight;
-    const pgW = Math.min(280, Math.max(185, this.W * 0.25));
-    const pgH = pgW * 1.32;
-    const pgX = this.W > 900 ? this.W * 0.69 - pgW / 2 : this.W / 2 - pgW / 2;
-    const pgY = this.H / 2 - pgH / 2;
-    this.page = { x: pgX, y: pgY, w: pgW, h: pgH };
+    const stage = document.getElementById("paper-stage")?.getBoundingClientRect();
+    if (stage && stage.width > 80 && stage.height > 80) {
+      const pgW = Math.min(220, stage.width * 0.92);
+      const pgH = pgW * 1.32;
+      this.page = {
+        x: stage.left + (stage.width - pgW) / 2,
+        y: stage.top + (stage.height - pgH) / 2,
+        w: pgW,
+        h: pgH,
+      };
+    } else {
+      this.page = { x: 0, y: 0, w: 0, h: 0 };
+    }
   }
 
   renderSmoothPaper() {
     const { paperCtx: ctx, W, H, page } = this;
     ctx.clearRect(0, 0, W, H);
     const { x, y, w, h } = page;
+    if (w <= 0 || h <= 0) return;
 
-    ctx.fillStyle = "#f8fafc";
+    // Warm parchment ground — archival ink world
+    ctx.fillStyle = "#e8e4d9";
     ctx.fillRect(x, y, w, h);
 
     const border = Math.max(12, w * 0.08);
     const barW   = w - border * 2;
-    const barH   = Math.max(8, w * 0.055);
+    const barH   = Math.max(7, w * 0.048);
     const barCount = 5;
     const topStart = y + border + h * 0.05;
     const spanY    = h - border * 2 - h * 0.1 - barH;
 
-    ctx.fillStyle = "#1d4ed8";
+    // Verdigris accent bars — the page's ruled lines
+    ctx.fillStyle = "#2d9b7f";
     for (let b = 0; b < barCount; b++) {
       const by = topStart + (b / (barCount - 1)) * spanY;
-      const bw = b === barCount - 1 ? barW * 0.62 : barW;
+      const bw = b === barCount - 1 ? barW * 0.58 : barW;
       ctx.fillRect(x + border, by, bw, barH);
     }
   }
@@ -119,7 +130,7 @@ class PaperParticleSystem {
 
   _autoDisintegrateStep() {
     const { x, y, w, h } = this.page;
-    if (this.particles.length >= 2200) return;
+    if (w <= 0 || h <= 0 || this.particles.length >= 2200) return;
 
     // Pick points along the paper edges & bars to naturally peel into sand
     for (let k = 0; k < 2; k++) {
@@ -142,7 +153,7 @@ class PaperParticleSystem {
         const px = ex + (Math.random() - 0.5) * 14;
         const py = ey + (Math.random() - 0.5) * 14;
         const isBar = Math.random() < 0.25;
-        const col = isBar ? [59, 130, 246] : [241, 245, 249];
+        const col = isBar ? [45, 155, 127] : [232, 228, 217];
         this.particles.push({
           x: px, y: py,
           homeX: px, homeY: py,
@@ -163,6 +174,7 @@ class PaperParticleSystem {
 
   _erodeAndSpawn(mx, my, speed) {
     const { x, y, w, h } = this.page;
+    if (w <= 0 || h <= 0) return;
     const nearX = Math.max(x, Math.min(x + w, mx));
     const nearY = Math.max(y, Math.min(y + h, my));
     const distToPaper = Math.hypot(mx - nearX, my - nearY);
@@ -192,7 +204,7 @@ class PaperParticleSystem {
       if (px < x || px > x + w || py < y || py > y + h) continue;
 
       const isBar = Math.random() < 0.32;
-      const col = isBar ? [59, 130, 246] : [241, 245, 249];
+      const col = isBar ? [45, 155, 127] : [232, 228, 217];
 
       this.particles.push({
         x: px, y: py,
@@ -219,7 +231,7 @@ class PaperParticleSystem {
 
     // Draw all visible text nodes from the landing page at exact positions
     const textTargets = landingEl.querySelectorAll(
-      ".brand-pill span, .pill-btn, .hero-eyebrow, .hero-title, .hero-tagline, .hero-features strong, .hero-features span, .cta-btn, .cta-ghost-btn, .landing-footer span"
+      ".brand-pill span, .pill-btn, .hero-title, .hero-tagline, .hero-manifest-label, .hf-num, .hero-features strong, .hero-features span, .cta-btn, .cta-ghost-btn, .landing-footer span, .footer-brand"
     );
 
     textTargets.forEach((el) => {
@@ -229,12 +241,12 @@ class PaperParticleSystem {
 
       // For buttons, draw their pill outline/fill too
       if (el.classList.contains("cta-btn") || el.classList.contains("primary-pill")) {
-        ctx.fillStyle = "#2563eb";
+        ctx.fillStyle = "#2d9b7f";
         ctx.beginPath();
         ctx.roundRect(rect.left, rect.top, rect.width, rect.height, 999);
         ctx.fill();
       } else if (el.classList.contains("cta-ghost-btn") || el.classList.contains("ghost")) {
-        ctx.strokeStyle = "rgba(96, 165, 250, 0.45)";
+        ctx.strokeStyle = "rgba(45, 155, 127, 0.45)";
         ctx.lineWidth = 1.5;
         ctx.beginPath();
         ctx.roundRect(rect.left, rect.top, rect.width, rect.height, 999);
@@ -718,8 +730,11 @@ function runCinematicTransition(afterComplete) {
   const onComplete = () => {
     isTransitioning = false;
     document.body.classList.remove("is-transitioning");
+    const hint = document.getElementById("transition-skip-hint");
+    if (hint) hint.hidden = true;
     // Hide landing page completely so no background text bleeds behind extractor
     landingEl.hidden = true;
+    extractorEl.hidden = false;
     extractorEl.style.pointerEvents = "auto";
     extractorEl.style.opacity = "1";
     document.querySelectorAll("#extractor-page .glass-panel, #extractor-page .extract-pill-bar, #extractor-page .extract-footer")
@@ -728,18 +743,83 @@ function runCinematicTransition(afterComplete) {
     if (afterComplete) afterComplete();
   };
 
-  sys.startTransition(landingEl, prepareExtractor, getExtractorTargets, onComplete);
+  // Honor prefers-reduced-motion immediately
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    isTransitioning = false;
+    document.body.classList.remove("is-transitioning");
+    showExtractorImmediate();
+    history.pushState({}, "", "/extract");
+    if (afterComplete) afterComplete();
+    return;
+  }
+
+  const hint = document.getElementById("transition-skip-hint");
+  if (hint) hint.hidden = false;
+
+  const skipTransition = (ev) => {
+    if (!isTransitioning) return;
+    if (ev.type === "keydown" && !["Escape", "Enter", " "].includes(ev.key)) return;
+    ev.preventDefault();
+    window.removeEventListener("keydown", skipTransition);
+    window.removeEventListener("pointerdown", skipTransition);
+    sys.particles = [];
+    sys.freeze();
+    onComplete();
+  };
+  setTimeout(() => {
+    if (!isTransitioning) return;
+    window.addEventListener("keydown", skipTransition);
+    window.addEventListener("pointerdown", skipTransition);
+  }, 150);
+
+  sys.startTransition(landingEl, prepareExtractor, getExtractorTargets, () => {
+    window.removeEventListener("keydown", skipTransition);
+    window.removeEventListener("pointerdown", skipTransition);
+    onComplete();
+  });
+}
+
+function resetToSubmit() {
+  clearTimeout(timer);
+  run = null;
+  reusedResult = false;
+  revision = "";
+  showAvailable = false;
+  generation++;
+  clearPending();
+  if (get("file")) get("file").value = "";
+  updateFile();
+  if (get("constraints")) get("constraints").value = "";
+  if (get("fresh")) get("fresh").checked = false;
+  alertMsg();
+  showQueue(false);
+  display("submit");
+  history.replaceState(null, "", "/extract");
 }
 
 /* SPA navigation */
 document.addEventListener("click", (e) => {
+  // Close history drawers on outside click
+  const lh = getL("landing-history");
+  if (lh && !lh.hidden && !lh.contains(e.target) && e.target !== getL("landing-queue-btn")) {
+    lh.hidden = true;
+    getL("landing-queue-btn")?.setAttribute("aria-expanded", "false");
+  }
+  const eh = get("history");
+  if (eh && !eh.hidden && !eh.contains(e.target) && e.target !== get("queue")) {
+    showQueue(false);
+  }
+
   const a = e.target.closest("a[href]");
   if (!a) return;
   const href = a.getAttribute("href");
   if (href === "/extract") {
     e.preventDefault();
     if (isTransitioning) return;
-    if (!extractorEl.hidden) return;
+    if (!extractorEl.hidden) {
+      resetToSubmit();
+      return;
+    }
     runCinematicTransition();
   } else if (href === "/") {
     e.preventDefault();
@@ -747,6 +827,21 @@ document.addEventListener("click", (e) => {
     history.pushState({}, "", "/");
     showLanding();
     run = null; generation = 0;
+  }
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  const lh = getL("landing-history");
+  if (lh && !lh.hidden) {
+    lh.hidden = true;
+    getL("landing-queue-btn")?.setAttribute("aria-expanded", "false");
+    getL("landing-queue-btn")?.focus();
+  }
+  const eh = get("history");
+  if (eh && !eh.hidden) {
+    showQueue(false);
+    get("queue")?.focus();
   }
 });
 
@@ -967,6 +1062,10 @@ async function action(name, control) {
 function toggleResults(active) {
   showAvailable = active; revision = ""; poll(++generation);
 }
+function announce(text) {
+  const el = document.getElementById("live-status");
+  if (el && el.textContent !== text) el.textContent = text;
+}
 async function poll(current) {
   clearTimeout(timer);
   const id = run;
@@ -985,8 +1084,11 @@ async function poll(current) {
         renderReport(get("results"), report, data, () => toggleResults(false), action, alertMsg);
         if (reusedResult) get("results").prepend(element("p",
           "Opened the matching completed evaluation. Choose a fresh evaluation on the upload form to run it again.", "notice"));
+        announce(data.filename + " evaluation report ready.");
       } else {
         renderProgress(get("progress"), data, action, () => toggleResults(true));
+        const activeStage = data.stages?.find((s) => s.id === data.stage)?.label || data.stage;
+        announce(data.filename + ": " + (labels[data.status] || data.status) + (activeStage ? " — " + activeStage : ""));
       }
       display(results ? "results" : "progress");
       revision = key;

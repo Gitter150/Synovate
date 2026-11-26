@@ -3,68 +3,89 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#0a0f1e">
-  <title>Synovate · Synopsis review</title>
+  <meta name="theme-color" content="#0e1117">
+  <title>Synovate · Synopsis evaluation</title>
   <link rel="icon" type="image/png" href="/assets/synovate-logo.png">
   <link rel="stylesheet" href="/assets/style.css">
   <script type="module" src="/assets/app.js"></script>
 </head>
 <body id="page-body" data-page="landing">
+  <a class="skip" href="#main">Skip to main content</a>
+  <div id="live-status" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+  <p id="transition-skip-hint" class="transition-skip-hint" hidden>Click anywhere or press Esc to skip</p>
 
   <!-- ░░ LANDING PAGE ░░ -->
   <div id="landing-page" class="landing-page">
     <canvas id="paper-canvas"></canvas>
 
-    <nav class="landing-pill-bar">
+    <nav class="landing-pill-bar" aria-label="Primary">
       <a class="brand-pill" href="/">
-        <img src="/assets/synovate-logo.png" alt="" width="28" height="28">
+        <img src="/assets/synovate-logo.png" alt="" width="26" height="26">
         <span>Synovate</span>
       </a>
       <div class="pill-nav-actions">
         <button id="landing-queue-btn" class="pill-btn ghost" aria-expanded="false" aria-controls="landing-history">Evaluations</button>
-        <a class="pill-btn primary-pill" href="/extract">Extract →</a>
+        <a class="pill-btn primary-pill" href="/extract">Start evaluation →</a>
       </div>
     </nav>
 
-    <section id="landing-history" class="landing-history-panel" hidden></section>
+    <section id="landing-history" class="landing-history-panel panel" hidden></section>
 
     <div class="landing-hero">
-      <div class="hero-eyebrow">Synopsis Review</div>
-      <h1 class="hero-title">Synovate</h1>
-      <p class="hero-tagline">
-        Upload a project synopsis — PDF, DOCX or text — and receive a full academic evaluation backed by traceable research evidence.
-      </p>
-      <ul class="hero-features">
-        <li>
-          <span class="hf-icon">≡</span>
-          <div>
-            <strong>Related work discovery</strong>
-            <span>Traceable sources and claim-level comparisons from open research databases.</span>
-          </div>
-        </li>
-        <li>
-          <span class="hf-icon">✓</span>
-          <div>
-            <strong>Academic assessment</strong>
-            <span>Qualitative findings, feasibility analysis, and open research questions.</span>
-          </div>
-        </li>
-        <li>
-          <span class="hf-icon">↓</span>
-          <div>
-            <strong>Downloadable reports</strong>
-            <span>Word and PDF copies with full source references ready to share.</span>
-          </div>
-        </li>
-      </ul>
-      <div class="hero-actions">
-        <a id="start-eval-btn" class="cta-btn" href="/extract">Start evaluation →</a>
-        <button id="landing-demo-btn" class="cta-ghost-btn" type="button">Run offline demo ↗</button>
+      <!-- Left column: thesis -->
+      <div class="hero-lead">
+        <h1 class="hero-title">Synovate</h1>
+        <p class="hero-tagline">
+          Upload a project synopsis — PDF, DOCX or text — and receive a full academic evaluation
+          backed by traceable research evidence. Local-first. No data leaves your machine.
+        </p>
+        <div class="hero-actions">
+          <a id="start-eval-btn" class="cta-btn" href="/extract">Start evaluation →</a>
+          <button id="landing-demo-btn" class="cta-ghost-btn" type="button">Run offline demo ↗</button>
+        </div>
       </div>
+
+      <!-- Right column: feature manifest -->
+      <div class="hero-manifest">
+        <p class="hero-manifest-label">What you receive</p>
+        <ul class="hero-features">
+          <li>
+            <span class="hf-num" aria-hidden="true">01</span>
+            <div>
+              <strong>Related work discovery</strong>
+              <span>Traceable sources and claim-level comparisons from open research databases.</span>
+            </div>
+          </li>
+          <li>
+            <span class="hf-num" aria-hidden="true">02</span>
+            <div>
+              <strong>Academic assessment</strong>
+              <span>Rubric findings, feasibility analysis, and open research questions.</span>
+            </div>
+          </li>
+          <li>
+            <span class="hf-num" aria-hidden="true">03</span>
+            <div>
+              <strong>Novelty recommendations</strong>
+              <span>Grounded directions for originality, each with counter-searches.</span>
+            </div>
+          </li>
+          <li>
+            <span class="hf-num" aria-hidden="true">04</span>
+            <div>
+              <strong>Downloadable reports</strong>
+              <span>Word and PDF copies with full source references ready to share.</span>
+            </div>
+          </li>
+        </ul>
+      </div>
+
+      <!-- Right stage: smooth solid paper sheet -->
+      <div id="paper-stage" class="hero-paper-stage" aria-hidden="true"></div>
     </div>
 
     <footer class="landing-footer">
-      <span>Synovate</span>
+      <span class="footer-brand">Synovate</span>
       <span>Local research workspace · No data leaves your machine</span>
     </footer>
   </div>
@@ -76,11 +97,11 @@
       <div class="extract-pill-left">
         <a class="pill-back" href="/">← Back</a>
         <span class="pill-divider"></span>
-        <span class="pill-label">Extract</span>
+        <span class="pill-label">Evaluate</span>
       </div>
       <div class="extract-pill-center">
         <a class="pill-logo-mini" href="/">
-          <img src="/assets/synovate-logo.png" alt="" width="22" height="22">
+          <img src="/assets/synovate-logo.png" alt="" width="20" height="20">
           <span>Synovate</span>
         </a>
       </div>
@@ -99,7 +120,9 @@
           <form class="glass-panel flow" id="upload">
             <h2 id="extract-title">Submit synopsis</h2>
             <div class="drop" id="drop">
-              <span class="upload-icon" aria-hidden="true">↑</span>
+              <span class="upload-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+              </span>
               <label for="file">Choose a synopsis</label>
               <input id="file" type="file" accept=".pdf,.docx,.txt,.md" aria-describedby="hint error">
               <div id="hint">
@@ -126,19 +149,25 @@
           </form>
 
           <aside class="glass-panel flow overview">
-            <h2>What you'll receive</h2>
+            <h2>Before you submit</h2>
             <ul class="features">
               <li>
-                <span aria-hidden="true" class="feature-icon">≡</span>
-                <div><strong>Related work</strong><small>Traceable sources and claim-level comparisons.</small></div>
+                <span aria-hidden="true" class="feature-icon">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+                </span>
+                <div><strong>1–3 page scope</strong><small>Keep PDFs and converted DOCX files concise. Diagrams and scans supported.</small></div>
               </li>
               <li>
-                <span aria-hidden="true" class="feature-icon">✓</span>
-                <div><strong>Academic assessment</strong><small>Qualitative findings, feasibility, and open questions.</small></div>
+                <span aria-hidden="true" class="feature-icon">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                </span>
+                <div><strong>Clear method &amp; claims</strong><small>State your problem, proposed approach, and expected evaluation criteria.</small></div>
               </li>
               <li>
-                <span aria-hidden="true" class="feature-icon">↓</span>
-                <div><strong>Local reports</strong><small>Word and PDF copies with source references.</small></div>
+                <span aria-hidden="true" class="feature-icon">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                </span>
+                <div><strong>Durable background queue</strong><small>Closing this tab leaves the worker running. Reopen anytime from Evaluations.</small></div>
               </li>
             </ul>
             <div class="demo-link">
@@ -154,7 +183,8 @@
     </main>
 
     <footer class="extract-footer">
-      <span>Synovate</span><span>Local research workspace</span>
+      <span class="footer-brand">Synovate</span>
+      <span>Local research workspace</span>
     </footer>
   </div>
 

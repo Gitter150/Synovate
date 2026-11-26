@@ -204,6 +204,10 @@ export function renderReport(root, report, data, onProgress, action, onError) {
       link.download = "";
       link.addEventListener("click", async (event) => {
         event.preventDefault();
+        if (link.getAttribute("aria-busy") === "true") return;
+        const originalText = link.textContent;
+        link.setAttribute("aria-busy", "true");
+        link.textContent = "Preparing " + name + "…";
         try {
           const response = await fetch(link.href, {signal: AbortSignal.timeout(15000)});
           if (!response.ok) throw Error("The " + name + " report is unavailable. Refresh to check export status.");
@@ -215,6 +219,10 @@ export function renderReport(root, report, data, onProgress, action, onError) {
           download.click();
           setTimeout(() => URL.revokeObjectURL(url), 5000);
         } catch (error) { onError(error.message); }
+        finally {
+          link.removeAttribute("aria-busy");
+          link.textContent = originalText;
+        }
       });
       downloads.append(link);
     } else downloads.append(button(name + " unavailable", () => {}, "button", true));
@@ -230,10 +238,11 @@ export function renderReport(root, report, data, onProgress, action, onError) {
   const stack = element("div", "", "blocks");
   const sections = {};
   for (const [id, text, title] of [
+    ["proposal", "Proposal", "Proposal interpretation"],
+    ["related", "Related work", "Related work and comparisons"],
+    ["rubric", "Rubric", "Academic and feasibility findings"],
     ["improvements", "Academic improvements", "Academic improvement suggestions"],
     ["recommendations", "Novelty", "Novelty recommendations"],
-    ["proposal", "Proposal", "Proposal interpretation"], ["related", "Related work", "Related work and comparisons"],
-    ["rubric", "Rubric", "Academic and feasibility findings"],
     ["coverage", "Coverage", "Search coverage and limitations"],
   ]) {
     const link = element("a", text);
@@ -402,11 +411,20 @@ export function renderReport(root, report, data, onProgress, action, onError) {
     const node = disclosure(item.change);
     node.append(element("small", human(item.priority) + " · " +
       (item.status === "unresolved" ? "Originality unverified" : human(item.status))));
-    for (const [key, title] of [["mechanism", "Mechanism"], ["motivation", "Motivation"], ["distinction", "Prior art"],
-      ["baseline", "Baseline"], ["data", "Data plan"], ["metrics", "Metrics"], ["experiment", "Experiment"],
-      ["resources", "Resources"], ["success", "Success criterion"], ["failure", "Failure condition"]]) {
-      node.append(element("h3", title), element("p", item[key]));
+    for (const [key, title] of [["mechanism", "Mechanism"], ["motivation", "Motivation"],
+      ["distinction", "Prior art"], ["experiment", "Experiment"]]) {
+      if (item[key]) node.append(element("h3", title), element("p", item[key]));
     }
+    const meta = element("dl", "", "rec-meta");
+    for (const [key, title] of [["baseline", "Baseline"], ["data", "Data plan"], ["metrics", "Metrics"],
+      ["resources", "Resources"], ["success", "Success criterion"], ["failure", "Failure condition"]]) {
+      if (item[key]) {
+        const cell = element("div");
+        cell.append(element("dt", title), element("dd", item[key]));
+        meta.append(cell);
+      }
+    }
+    if (meta.childElementCount) node.append(meta);
     for (const id of item.related) {
       const work = works.get(id);
       if (work) node.append(external(work.url, work.title));
