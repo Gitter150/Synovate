@@ -1,265 +1,574 @@
 import {renderProgress, renderReport, element, button, labels} from "./views.js";
 
 /* ══════════════════════════════════════════════════════════════════
-   SAND MURMURATION PARTICLE SYSTEM  v4
+   SMOOTH SOLID PAPER + AUTO & CURSOR SAND DISINTEGRATION
+   + TEXT-TO-SAND 7-SECOND CINEMATIC TRANSITION
    ──────────────────────────────────────────────────────────────────
-   Fine glowing sand grains that continuously flow like a murmuration:
-     PAGE     – sand grains form the document/page icon (thick outer
-                border + horizontal text bars, last bar shorter) while
-                continuously shimmering with organic wave motion.
-     BURST    – cursor moved; sand lifts off the page in a swirling wave
-                toward the cursor.
-     FOLLOW   – sand streams and swirls around the cursor like a living
-                murmuration flock / wind-blown sand.
-     RETURN   – cursor idle ≥2.5 s; sand flows back in curving streams
-                into the page design.
+   States:
+     SOLID       – Smooth, flat, opaque document sheet on load.
+                   Automatically begins gently disintegrating after ~0.9s.
+     ACTIVE      – High-density sand breaks away from the paper & swirls
+                   around the cursor (~3,800+ grains).
+     SETTLING    – Cursor idle ≥2.5 s; particles settle back.
+     TRANSITION  – 7s cinematic sequence: actual landing words ("Synovate",
+                   tagline, features, buttons) + paper disintegrate into
+                   ~5,500+ sand grains, swirl densely, and reconstruct the
+                   solid opaque evaluation interface.
+     FROZEN      – Evaluation UI materialized; particles stopped.
 ══════════════════════════════════════════════════════════════════ */
 
 class PaperParticleSystem {
   constructor(canvas) {
-    this.canvas    = canvas;
-    this.ctx       = canvas.getContext("2d");
-    this.W         = 0;
-    this.H         = 0;
-    this.mouse     = { x: 0, y: 0, vx: 0, vy: 0 };
-    this.hasMouse  = false;
-    this.lastMove  = 0;
-    this.state     = "PAGE";   // PAGE | BURST | FOLLOW | RETURN
-    this.burstTick = 0;
-    this.time      = 0;
-    this.particles = [];
-    this.raf       = null;
+    this.canvas     = canvas;
+    this.ctx        = canvas.getContext("2d");
+    this.paperBuf   = document.createElement("canvas");
+    this.paperCtx   = this.paperBuf.getContext("2d");
+    this.textBuf    = document.createElement("canvas");
+    this.textCtx    = this.textBuf.getContext("2d");
+    this.W          = 0;
+    this.H          = 0;
+    this.mouse      = { x: 0, y: 0, vx: 0, vy: 0 };
+    this.hasMouse   = false;
+    this.lastMove   = 0;
+    this.loadTime   = performance.now();
+    this.state      = "SOLID";   // SOLID | ACTIVE | SETTLING | TRANSITION | FROZEN
+    this.frozen     = false;
+    this.time       = 0;
+    this.particles  = [];
+    this.raf        = null;
 
-    this._onResize = () => { this.resize(); this.rebuildTargets(); };
+    // Transition state
+    this.txStart    = 0;
+    this.txDuration = 7000;
+    this.txTargets  = [];
+    this.txOnComplete = null;
+    this.txPreparedReveal = false;
+
+    this._onResize = () => {
+      this.resize();
+      if (this.state === "SOLID") this.renderSmoothPaper();
+    };
     window.addEventListener("resize", this._onResize);
     this.resize();
-    this.buildPageTargets();
-    this.spawn();
+    this.renderSmoothPaper();
   }
 
-  /* ── geometry ───────────────────────────────────────────────── */
+  /* ── geometry & smooth solid paper ───────────────────────────── */
 
   resize() {
-    this.W = this.canvas.width  = window.innerWidth;
-    this.H = this.canvas.height = window.innerHeight;
+    this.W = this.canvas.width  = this.paperBuf.width  = this.textBuf.width  = window.innerWidth;
+    this.H = this.canvas.height = this.paperBuf.height = this.textBuf.height = window.innerHeight;
+    const pgW = Math.min(280, Math.max(185, this.W * 0.25));
+    const pgH = pgW * 1.32;
+    const pgX = this.W > 900 ? this.W * 0.69 - pgW / 2 : this.W / 2 - pgW / 2;
+    const pgY = this.H / 2 - pgH / 2;
+    this.page = { x: pgX, y: pgY, w: pgW, h: pgH };
   }
 
-  /* Build sand target positions matching the document/page icon:
-     - Thick outer border frame
-     - 5 thick horizontal bars inside (5th bar ~62% width)
-     Positioned on the right-center on wide screens so it sits cleanly
-     beside the hero description.                                      */
-  buildPageTargets() {
-    const W = this.W, H = this.H;
-    const pgW = Math.min(280, Math.max(180, W * 0.25));
-    const pgH = pgW * 1.28;
-    const pgX = W > 900 ? W * 0.69 - pgW / 2 : W / 2 - pgW / 2;
-    const pgY = H / 2 - pgH / 2;
+  renderSmoothPaper() {
+    const { paperCtx: ctx, W, H, page } = this;
+    ctx.clearRect(0, 0, W, H);
+    const { x, y, w, h } = page;
 
-    this.page = { x: pgX, y: pgY, w: pgW, h: pgH };
-    this.pageTargets = [];
+    ctx.fillStyle = "#f8fafc";
+    ctx.fillRect(x, y, w, h);
 
-    const borderT = Math.max(10, pgW * 0.055);
-    const addBand = (x0, y0, w, h, count) => {
-      for (let i = 0; i < count; i++) {
-        this.pageTargets.push({
-          x: x0 + Math.random() * w,
-          y: y0 + Math.random() * h,
-        });
-      }
-    };
-
-    // Outer frame (top, bottom, left, right)
-    addBand(pgX, pgY, pgW, borderT, 180);
-    addBand(pgX, pgY + pgH - borderT, pgW, borderT, 180);
-    addBand(pgX, pgY + borderT, borderT, pgH - borderT * 2, 210);
-    addBand(pgX + pgW - borderT, pgY + borderT, borderT, pgH - borderT * 2, 210);
-
-    // Inner horizontal text bars (matching the uploaded page icon)
-    const padX   = borderT + pgW * 0.11;
-    const innerW = pgW - padX * 2;
-    const barH   = Math.max(8, pgW * 0.048);
+    const border = Math.max(12, w * 0.08);
+    const barW   = w - border * 2;
+    const barH   = Math.max(8, w * 0.055);
     const barCount = 5;
-    const topStart = pgY + borderT + pgH * 0.11;
-    const spanY    = pgH - borderT * 2 - pgH * 0.22 - barH;
+    const topStart = y + border + h * 0.05;
+    const spanY    = h - border * 2 - h * 0.1 - barH;
 
+    ctx.fillStyle = "#1d4ed8";
     for (let b = 0; b < barCount; b++) {
       const by = topStart + (b / (barCount - 1)) * spanY;
-      const bw = b === barCount - 1 ? innerW * 0.62 : innerW;
-      const grains = b === barCount - 1 ? 105 : 155;
-      addBand(pgX + padX, by, bw, barH, grains);
+      const bw = b === barCount - 1 ? barW * 0.62 : barW;
+      ctx.fillRect(x + border, by, bw, barH);
     }
   }
 
-  rebuildTargets() {
-    this.buildPageTargets();
-    const tgts = this.pageTargets;
-    this.particles.forEach((p, i) => {
-      const t = tgts[i % tgts.length];
-      p.homeX = t.x; p.homeY = t.y;
-    });
-  }
-
-  /* ── factory helpers ─────────────────────────────────────────── */
-
-  makeColor() {
-    const palette = [
-      [255, 255, 255],  // bright white sand
-      [219, 234, 254],  // blue-100
-      [191, 219, 254],  // blue-200
-      [147, 197, 253],  // blue-300
-      [96, 165, 250],   // blue-400
-    ];
-    const [r, g, b] = palette[Math.floor(Math.random() * palette.length)];
-    return { r, g, b, baseAlpha: 0.45 + Math.random() * 0.5 };
-  }
-
-  spawn() {
-    this.particles = this.pageTargets.map((t) => ({
-      x: t.x + (Math.random() - 0.5) * this.W * 0.85,
-      y: t.y + (Math.random() - 0.5) * this.H * 0.85,
-      vx: (Math.random() - 0.5) * 2,
-      vy: (Math.random() - 0.5) * 2,
-      homeX: t.x,
-      homeY: t.y,
-      color: this.makeColor(),
-      size: 1.2 + Math.random() * 1.4,     // fine sand grain size
-      alpha: 0,
-      phase: Math.random() * Math.PI * 2,
-      freq: 0.6 + Math.random() * 1.1,
-      swirlDir: Math.random() < 0.5 ? 1 : -1,
-      followRadius: 14 + Math.random() * 105,
-      lag: 0.018 + Math.random() * 0.045,
-    }));
-  }
-
-  /* ── mouse input ─────────────────────────────────────────────── */
+  /* ── automatic + cursor disintegration ────────────────────────── */
 
   trackMouse(x, y) {
-    this.mouse.vx = (x - this.mouse.x) * 0.35;
-    this.mouse.vy = (y - this.mouse.y) * 0.35;
+    if (this.frozen || this.state === "TRANSITION") return;
+
+    const dx = x - this.mouse.x;
+    const dy = y - this.mouse.y;
+    const speed = Math.hypot(dx, dy);
+    this.mouse.vx = dx * 0.38;
+    this.mouse.vy = dy * 0.38;
     this.mouse.x = x;
     this.mouse.y = y;
     this.lastMove = performance.now();
 
     if (!this.hasMouse) {
       this.hasMouse = true;
-      if (this.state === "PAGE") this._startBurst();
+      return;
     }
-    if (this.state === "RETURN" || this.state === "PAGE") this._startBurst();
-    this.state = "BURST";
+    if (speed < 1.2) return;
+
+    this.state = "ACTIVE";
+    this._erodeAndSpawn(x, y, speed, false);
   }
 
   leave() {
+    if (this.frozen || this.state === "TRANSITION") return;
     this.hasMouse = false;
   }
 
-  _startBurst() {
-    const cx = this.page.x + this.page.w / 2;
-    const cy = this.page.y + this.page.h / 2;
-    for (const p of this.particles) {
-      const dx = p.x - cx, dy = p.y - cy;
-      const len = Math.sqrt(dx * dx + dy * dy) || 1;
-      const swirlX = -dy / len;
-      const swirlY = dx / len;
-      const force = 1.5 + Math.random() * 3.5;
-      p.vx += (dx / len) * force + swirlX * force * 0.8 * p.swirlDir;
-      p.vy += (dy / len) * force + swirlY * force * 0.8 * p.swirlDir;
+  _autoDisintegrateStep() {
+    const { x, y, w, h } = this.page;
+    if (this.particles.length >= 2200) return;
+
+    // Pick points along the paper edges & bars to naturally peel into sand
+    for (let k = 0; k < 2; k++) {
+      const side = Math.floor(Math.random() * 4);
+      let ex, ey;
+      if (side === 0)      { ex = x + Math.random() * w; ey = y + Math.random() * 14; }
+      else if (side === 1) { ex = x + w - Math.random() * 14; ey = y + Math.random() * h; }
+      else if (side === 2) { ex = x + Math.random() * w; ey = y + h - Math.random() * 14; }
+      else                 { ex = x + Math.random() * 14; ey = y + Math.random() * h; }
+
+      const pctx = this.paperCtx;
+      pctx.save();
+      pctx.globalCompositeOperation = "destination-out";
+      pctx.beginPath();
+      pctx.arc(ex, ey, 7 + Math.random() * 7, 0, Math.PI * 2);
+      pctx.fill();
+      pctx.restore();
+
+      for (let i = 0; i < 14; i++) {
+        const px = ex + (Math.random() - 0.5) * 14;
+        const py = ey + (Math.random() - 0.5) * 14;
+        const isBar = Math.random() < 0.25;
+        const col = isBar ? [59, 130, 246] : [241, 245, 249];
+        this.particles.push({
+          x: px, y: py,
+          homeX: px, homeY: py,
+          vx: (Math.random() - 0.5) * 1.4,
+          vy: -0.3 - Math.random() * 0.9,
+          r: col[0], g: col[1], b: col[2],
+          size: 1.1 + Math.random() * 1.1,
+          alpha: 0.75 + Math.random() * 0.25,
+          phase: Math.random() * Math.PI * 2,
+          swirlDir: Math.random() < 0.5 ? 1 : -1,
+          orbitR: 16 + Math.random() * 120,
+          lag: 0.02 + Math.random() * 0.045,
+          autoDrift: true,
+        });
+      }
     }
-    this.burstTick = 0;
+  }
+
+  _erodeAndSpawn(mx, my, speed) {
+    const { x, y, w, h } = this.page;
+    const nearX = Math.max(x, Math.min(x + w, mx));
+    const nearY = Math.max(y, Math.min(y + h, my));
+    const distToPaper = Math.hypot(mx - nearX, my - nearY);
+
+    const erX = distToPaper < 75 ? nearX : nearX + (Math.random() - 0.5) * 34;
+    const erY = distToPaper < 75 ? nearY : nearY + (Math.random() - 0.5) * 34;
+    const radius = distToPaper < 75 ? Math.min(34, 14 + speed * 0.45) : 14;
+
+    const pctx = this.paperCtx;
+    pctx.save();
+    pctx.globalCompositeOperation = "destination-out";
+    pctx.beginPath();
+    pctx.arc(erX, erY, radius, 0, Math.PI * 2);
+    pctx.fill();
+    pctx.restore();
+
+    // Large quantity of sand particles around the cursor
+    const maxParticles = 3800;
+    const spawnCount = Math.min(75, Math.max(24, Math.floor(speed * 1.4)));
+    if (this.particles.length >= maxParticles) return;
+
+    for (let i = 0; i < spawnCount; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const r = Math.random() * radius;
+      const px = erX + Math.cos(a) * r;
+      const py = erY + Math.sin(a) * r;
+      if (px < x || px > x + w || py < y || py > y + h) continue;
+
+      const isBar = Math.random() < 0.32;
+      const col = isBar ? [59, 130, 246] : [241, 245, 249];
+
+      this.particles.push({
+        x: px, y: py,
+        homeX: px, homeY: py,
+        vx: (mx - px) * 0.06 + (Math.random() - 0.5) * 3.2,
+        vy: (my - py) * 0.06 + (Math.random() - 0.5) * 3.2,
+        r: col[0], g: col[1], b: col[2],
+        size: 1.0 + Math.random() * 1.1,
+        alpha: 0.85 + Math.random() * 0.15,
+        phase: Math.random() * Math.PI * 2,
+        swirlDir: Math.random() < 0.5 ? 1 : -1,
+        orbitR: 12 + Math.random() * 115,
+        lag: 0.025 + Math.random() * 0.045,
+        autoDrift: false,
+      });
+    }
+  }
+
+  /* ── Render landing page words into offscreen buffer & sample pixels ── */
+
+  _captureLandingTextToBuffer(landingEl) {
+    const { textCtx: ctx, W, H } = this;
+    ctx.clearRect(0, 0, W, H);
+
+    // Draw all visible text nodes from the landing page at exact positions
+    const textTargets = landingEl.querySelectorAll(
+      ".brand-pill span, .pill-btn, .hero-eyebrow, .hero-title, .hero-tagline, .hero-features strong, .hero-features span, .cta-btn, .cta-ghost-btn, .landing-footer span"
+    );
+
+    textTargets.forEach((el) => {
+      const rect = el.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const cs = getComputedStyle(el);
+
+      // For buttons, draw their pill outline/fill too
+      if (el.classList.contains("cta-btn") || el.classList.contains("primary-pill")) {
+        ctx.fillStyle = "#2563eb";
+        ctx.beginPath();
+        ctx.roundRect(rect.left, rect.top, rect.width, rect.height, 999);
+        ctx.fill();
+      } else if (el.classList.contains("cta-ghost-btn") || el.classList.contains("ghost")) {
+        ctx.strokeStyle = "rgba(96, 165, 250, 0.45)";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.roundRect(rect.left, rect.top, rect.width, rect.height, 999);
+        ctx.stroke();
+      }
+
+      // Draw text lines using Range rects for accurate wrapping
+      ctx.font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+      ctx.fillStyle = cs.color;
+      ctx.textBaseline = "top";
+
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = walker.nextNode())) {
+        const text = node.textContent;
+        if (!text || !text.trim()) continue;
+        // Split into words to handle multi-line wrapping cleanly
+        let offset = 0;
+        const words = text.split(/(\s+)/);
+        for (const w of words) {
+          if (w.trim().length > 0) {
+            const range = document.createRange();
+            range.setStart(node, offset);
+            range.setEnd(node, offset + w.length);
+            const r = range.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0) {
+              ctx.fillText(w, r.left, r.top);
+            }
+          }
+          offset += w.length;
+        }
+      }
+    });
+  }
+
+  /* ── 7-second cinematic Start Evaluation transition ───────────── */
+
+  startTransition(landingEl, prepareExtractorFn, getExtractorTargetsFn, onCompleteFn) {
+    if (this.state === "TRANSITION") return;
+    this.state = "TRANSITION";
+    this.frozen = false;
+    this.hasMouse = false;
+    this.txStart = performance.now();
+    this.txPreparedReveal = false;
+    this.txPrepareFn = prepareExtractorFn;
+    this.txGetTargetsFn = getExtractorTargetsFn;
+    this.txOnComplete = onCompleteFn;
+    this.txTargets = [];
+
+    // Capture exact pixels of "Synovate" and all landing words
+    this._captureLandingTextToBuffer(landingEl);
+
+    // Sample thousands of sand particles directly from the text buffer & paper buffer
+    const newParticles = [];
+    const sampleBuffer = (bufCtx, step, maxCount) => {
+      const img = bufCtx.getImageData(0, 0, this.W, this.H).data;
+      const hits = [];
+      for (let py = 0; py < this.H; py += step) {
+        for (let px = 0; px < this.W; px += step) {
+          const idx = (py * this.W + px) * 4;
+          if (img[idx + 3] > 60) {
+            hits.push([px, py, img[idx], img[idx + 1], img[idx + 2]]);
+          }
+        }
+      }
+      // Subsample or keep up to maxCount
+      const stride = Math.max(1, hits.length / maxCount);
+      for (let i = 0; i < hits.length; i += stride) {
+        const h = hits[Math.floor(i)];
+        newParticles.push(this._makeTxParticle(h[0], h[1], [h[2], h[3], h[4]]));
+      }
+    };
+
+    sampleBuffer(this.textCtx, 3, 3200);   // ~3,200 grains from words ("Synovate", tagline, etc.)
+    sampleBuffer(this.paperCtx, 4, 2400);  // ~2,400 grains from the solid paper
+
+    // Keep any already-floating sand particles and convert them into transition particles
+    for (const pt of this.particles) {
+      newParticles.push(this._makeTxParticle(pt.x, pt.y, [pt.r, pt.g, pt.b]));
+    }
+
+    this.particles = newParticles;
+
+    // Immediately hide DOM text so our crisp pixel-accurate textBuf takes over seamlessly
+    landingEl.classList.add("is-capturing");
+    const hero = landingEl.querySelector(".landing-hero");
+    const bar  = landingEl.querySelector(".landing-pill-bar");
+    const foot = landingEl.querySelector(".landing-footer");
+    if (hero) hero.style.opacity = "0";
+    if (bar)  bar.style.opacity  = "0";
+    if (foot) foot.style.opacity = "0";
+
+    this.start();
+  }
+
+  _makeTxParticle(px, py, col) {
+    const cx = this.W / 2, cy = this.H / 2;
+    const dx = px - cx, dy = py - cy;
+    const len = Math.hypot(dx, dy) || 1;
+    return {
+      x: px, y: py,
+      originX: px, originY: py,
+      targetX: cx, targetY: cy,
+      vx: (dx / len) * (0.4 + Math.random() * 1.6) + (Math.random() - 0.5) * 1.6,
+      vy: (dy / len) * (0.4 + Math.random() * 1.6) - Math.random() * 1.2,
+      r: col[0], g: col[1], b: col[2],
+      size: 1.1 + Math.random() * 1.2,
+      alpha: 0.95,
+      phase: Math.random() * Math.PI * 2,
+      swirlDir: Math.random() < 0.5 ? 1 : -1,
+      delay: Math.random() * 0.75,
+    };
+  }
+
+  freeze() {
+    this.frozen = true;
+    this.state = "FROZEN";
+    this.hasMouse = false;
+  }
+
+  resetToSolid() {
+    this.frozen = false;
+    this.state = "SOLID";
+    this.hasMouse = false;
+    this.loadTime = performance.now();
+    this.particles = [];
+    this.textCtx.clearRect(0, 0, this.W, this.H);
+    this.renderSmoothPaper();
   }
 
   /* ── update loop ─────────────────────────────────────────────── */
 
   update() {
     this.time += 0.025;
-    const now    = performance.now();
-    const idleMs = 2500;
+    const now = performance.now();
+
+    /* ── Automatic gentle disintegration after ~0.8s on landing page ── */
+    if (this.state === "SOLID") {
+      if (now - this.loadTime > 800) {
+        this._autoDisintegrateStep();
+      }
+      // Update any auto-drifting sand grains
+      for (const pt of this.particles) {
+        pt.vx += Math.cos(pt.y * 0.018 + this.time + pt.phase) * 0.08;
+        pt.vy += Math.sin(pt.x * 0.018 + this.time + pt.phase) * 0.06 - 0.015;
+        pt.vx *= 0.96;
+        pt.vy *= 0.96;
+        pt.x += pt.vx;
+        pt.y += pt.vy;
+      }
+      return;
+    }
+
+    /* ── Cinematic 7-second Start Evaluation Transition ── */
+    if (this.state === "TRANSITION") {
+      const elapsed = now - this.txStart;
+      const p = Math.min(1, elapsed / this.txDuration);
+
+      // 0–1.5s: Erode textBuf ("Synovate" + words) & paperBuf organically into sand
+      if (elapsed <= 1600) {
+        for (const bufCtx of [this.textCtx, this.paperCtx]) {
+          bufCtx.save();
+          bufCtx.globalCompositeOperation = "destination-out";
+          // Organic sand-bite erosion across the screen
+          for (let i = 0; i < 45; i++) {
+            const ex = Math.random() * this.W;
+            const ey = Math.random() * this.H;
+            bufCtx.beginPath();
+            bufCtx.arc(ex, ey, 14 + Math.random() * 28, 0, Math.PI * 2);
+            bufCtx.fill();
+          }
+          if (elapsed > 1300) {
+            bufCtx.fillStyle = "rgba(0,0,0,0.25)";
+            bufCtx.fillRect(0, 0, this.W, this.H);
+          }
+          bufCtx.restore();
+        }
+      } else if (elapsed < 1750) {
+        this.textCtx.clearRect(0, 0, this.W, this.H);
+        this.paperCtx.clearRect(0, 0, this.W, this.H);
+      }
+
+      // At 3.3s: mount extractor UI (hidden clip-path) and measure panel targets
+      if (elapsed >= 3300 && !this.txPreparedReveal) {
+        this.txPreparedReveal = true;
+        if (this.txPrepareFn) this.txPrepareFn();
+        this.txTargets = this.txGetTargetsFn ? this.txGetTargetsFn() : [];
+        const tgts = this.txTargets;
+        if (tgts.length) {
+          this.particles.forEach((pt, idx) => {
+            const tgt = tgts[idx % tgts.length];
+            pt.targetX = tgt.x;
+            pt.targetY = tgt.y;
+          });
+        }
+      }
+
+      // 3.6s–6.2s: Progressively materialize solid opaque extractor page & panels
+      if (elapsed >= 3600) {
+        const rp = Math.min(1, (elapsed - 3600) / 2500);
+        const ease = 1 - Math.pow(1 - rp, 3);
+        const extractorEl = document.getElementById("extractor-page");
+        if (extractorEl) {
+          extractorEl.style.opacity = String(Math.min(1, ease * 1.4));
+        }
+        const insetV = ((1 - ease) * 50).toFixed(2);
+        const insetH = ((1 - ease) * 42).toFixed(2);
+        const panels = document.querySelectorAll("#extractor-page .glass-panel, #extractor-page .extract-pill-bar, #extractor-page .extract-footer");
+        panels.forEach((panel) => {
+          if (rp >= 0.995) {
+            panel.style.clipPath = "none";
+            panel.style.opacity  = "1";
+          } else {
+            panel.style.clipPath = `inset(${insetV}% ${insetH}% ${insetV}% ${insetH}% round 18px)`;
+            panel.style.opacity  = String(Math.min(1, ease * 1.15));
+          }
+        });
+      }
+
+      const t = this.time;
+      for (const pt of this.particles) {
+        if (elapsed < 1500) {
+          const localP = Math.max(0, (elapsed / 1500) - pt.delay * 0.55);
+          if (localP > 0) {
+            pt.vx += Math.cos(pt.y * 0.02 + t + pt.phase) * 0.16;
+            pt.vy += Math.sin(pt.x * 0.02 + t + pt.phase) * 0.16 - 0.04;
+            pt.x += pt.vx;
+            pt.y += pt.vy;
+          }
+        } else if (elapsed < 3500) {
+          const cx = this.W / 2, cy = this.H / 2;
+          const dx = pt.x - cx, dy = pt.y - cy;
+          const angle = Math.atan2(dy, dx) + pt.swirlDir * 0.018;
+          const dist  = Math.hypot(dx, dy);
+          pt.vx += -Math.sin(angle) * 0.48 * pt.swirlDir + Math.cos(pt.y * 0.012 + t * 1.5 + pt.phase) * 0.24;
+          pt.vy +=  Math.cos(angle) * 0.48 * pt.swirlDir + Math.sin(pt.x * 0.012 + t * 1.3 + pt.phase) * 0.24;
+          if (dist > Math.min(this.W, this.H) * 0.48) {
+            pt.vx -= dx * 0.0016;
+            pt.vy -= dy * 0.0016;
+          }
+          pt.vx *= 0.94;
+          pt.vy *= 0.94;
+          pt.x += pt.vx;
+          pt.y += pt.vy;
+        } else if (elapsed < 5600) {
+          const convP = (elapsed - 3500) / 2100;
+          const pull = 0.022 + convP * 0.068;
+          pt.vx += (pt.targetX - pt.x) * pull;
+          pt.vy += (pt.targetY - pt.y) * pull;
+          pt.vx += Math.cos(pt.y * 0.015 + t + pt.phase) * (0.14 * (1 - convP));
+          pt.vy += Math.sin(pt.x * 0.015 + t + pt.phase) * (0.14 * (1 - convP));
+          pt.vx *= 0.85;
+          pt.vy *= 0.85;
+          pt.x += pt.vx;
+          pt.y += pt.vy;
+        } else {
+          const settleP = Math.min(1, (elapsed - 5600) / 1400);
+          pt.vx += (pt.targetX - pt.x) * 0.08;
+          pt.vy += (pt.targetY - pt.y) * 0.08;
+          pt.vx *= 0.78;
+          pt.vy *= 0.78;
+          pt.x += pt.vx;
+          pt.y += pt.vy;
+          pt.alpha = Math.max(0, 0.95 * (1 - settleP));
+        }
+      }
+
+      if (p >= 1) {
+        this.particles = [];
+        this.freeze();
+        if (this.txOnComplete) this.txOnComplete();
+      }
+      return;
+    }
+
+    /* ── FROZEN state ── */
+    if (this.state === "FROZEN") {
+      for (let i = this.particles.length - 1; i >= 0; i--) {
+        const pt = this.particles[i];
+        pt.vx *= 0.88;
+        pt.vy *= 0.88;
+        pt.x += pt.vx;
+        pt.y += pt.vy;
+        pt.alpha -= 0.03;
+        if (pt.alpha <= 0) this.particles.splice(i, 1);
+      }
+      return;
+    }
+
+    /* ── ACTIVE / SETTLING on landing page ── */
+    if (this.state === "ACTIVE") {
+      // Also continue gentle auto-disintegration so paper keeps feeding sand
+      if (this.particles.length < 3600 && Math.random() < 0.45) {
+        this._autoDisintegrateStep();
+      }
+      if (!this.hasMouse || now - this.lastMove > 2600) {
+        this.state = "SETTLING";
+      }
+    }
+
     const mx = this.mouse.x, my = this.mouse.y;
+    const t  = this.time;
 
-    this.mouse.vx *= 0.9;
-    this.mouse.vy *= 0.9;
-
-    if (this.state === "BURST") {
-      this.burstTick++;
-      if (this.burstTick > 16) this.state = "FOLLOW";
-    }
-
-    const idle = this.hasMouse && (now - this.lastMove) > idleMs;
-    if (!this.hasMouse || idle) {
-      if (this.state === "FOLLOW" || this.state === "BURST") {
-        this.state = "RETURN";
+    if (this.state === "ACTIVE") {
+      for (const pt of this.particles) {
+        const angle = Math.atan2(pt.y - my, pt.x - mx) + pt.swirlDir * 0.05;
+        const tx = mx + Math.cos(angle) * pt.orbitR + this.mouse.vx;
+        const ty = my + Math.sin(angle) * pt.orbitR + this.mouse.vy;
+        pt.vx += (tx - pt.x) * pt.lag;
+        pt.vy += (ty - pt.y) * pt.lag;
+        pt.vx += Math.cos(pt.y * 0.02 + t + pt.phase) * 0.2;
+        pt.vy += Math.sin(pt.x * 0.02 + t + pt.phase) * 0.2;
+        pt.vx *= 0.86;
+        pt.vy *= 0.86;
+        pt.x += pt.vx;
+        pt.y += pt.vy;
       }
-    }
-
-    const t = this.time;
-
-    for (const p of this.particles) {
-      if (this.state === "FOLLOW" || this.state === "BURST") {
-        /* ── Murmuration flow around cursor ── */
-        const dx = p.x - mx;
-        const dy = p.y - my;
-        const dist = Math.sqrt(dx * dx + dy * dy) || 1;
-
-        // Flow angle creates curving murmuration ribbons around cursor
-        const angle = Math.atan2(dy, dx) + p.swirlDir * 0.045;
-        const wave  = Math.sin(t * p.freq + p.phase) * 22;
-        const targetR = p.followRadius + wave;
-        const tx = mx + Math.cos(angle) * targetR + this.mouse.vx * 1.4;
-        const ty = my + Math.sin(angle) * targetR + this.mouse.vy * 1.4;
-
-        p.vx += (tx - p.x) * p.lag;
-        p.vy += (ty - p.y) * p.lag;
-
-        // Organic curl turbulence so grains stream like sand
-        p.vx += Math.cos(p.y * 0.015 + t * 1.4 + p.phase) * 0.22;
-        p.vy += Math.sin(p.x * 0.015 + t * 1.2 + p.phase) * 0.22;
-
-        // Slight repulsion if too tightly packed at cursor center
-        if (dist < 14) {
-          p.vx += (dx / dist) * 0.6;
-          p.vy += (dy / dist) * 0.6;
-        }
-
-        p.vx *= 0.87;
-        p.vy *= 0.87;
-        p.alpha += (p.color.baseAlpha * 0.85 - p.alpha) * 0.08;
-
-      } else {
-        /* ── PAGE or RETURN: murmuration stream back into page design ── */
-        const stiffness = this.state === "PAGE" ? 0.065 : 0.05;
-        const damping   = this.state === "PAGE" ? 0.78  : 0.84;
-
-        // Continuous living sand shimmer around home point
-        const rippleX = Math.sin(t * p.freq + p.homeY * 0.03 + p.phase) * 2.2;
-        const rippleY = Math.cos(t * p.freq + p.homeX * 0.03 + p.phase) * 2.2;
-        const tx = p.homeX + rippleX;
-        const ty = p.homeY + rippleY;
-
-        p.vx += (tx - p.x) * stiffness;
-        p.vy += (ty - p.y) * stiffness;
-
-        // While returning, add gentle murmuration curve
-        if (this.state === "RETURN") {
-          p.vx += Math.cos(p.y * 0.012 + t + p.phase) * 0.16;
-          p.vy += Math.sin(p.x * 0.012 + t + p.phase) * 0.16;
-        }
-
-        p.vx *= damping;
-        p.vy *= damping;
-
-        p.alpha += (p.color.baseAlpha - p.alpha) * 0.06;
+    } else if (this.state === "SETTLING") {
+      let settled = 0;
+      for (const pt of this.particles) {
+        pt.vx += (pt.homeX - pt.x) * 0.075;
+        pt.vy += (pt.homeY - pt.y) * 0.075;
+        pt.vx *= 0.8;
+        pt.vy *= 0.8;
+        pt.x += pt.vx;
+        pt.y += pt.vy;
+        if (Math.hypot(pt.homeX - pt.x, pt.homeY - pt.y) < 3) settled++;
       }
-
-      p.x += p.vx;
-      p.y += p.vy;
-    }
-
-    if (this.state === "RETURN") {
-      const settled = this.particles.filter(
-        p => Math.abs(p.x - p.homeX) < 12 && Math.abs(p.y - p.homeY) < 12
-      ).length;
-      if (settled > this.particles.length * 0.78) this.state = "PAGE";
+      if (this.particles.length === 0 || settled > this.particles.length * 0.88) {
+        this.state = "SOLID";
+        this.loadTime = performance.now();
+        this.particles = [];
+        this.renderSmoothPaper();
+      }
     }
   }
 
@@ -269,34 +578,17 @@ class PaperParticleSystem {
     const { ctx, W, H } = this;
     ctx.clearRect(0, 0, W, H);
 
-    // Subtle page ambient glow behind the sand formation
-    if (this.state === "PAGE" || this.state === "RETURN") {
-      const { x, y, w, h } = this.page;
-      const cx = x + w / 2, cy = y + h / 2;
-      const grd = ctx.createRadialGradient(cx, cy, w * 0.15, cx, cy, h * 0.75);
-      grd.addColorStop(0, "rgba(59,130,246,0.10)");
-      grd.addColorStop(1, "rgba(59,130,246,0)");
-      ctx.fillStyle = grd;
-      ctx.fillRect(x - w * 0.4, y - h * 0.3, w * 1.8, h * 1.6);
+    if (this.state !== "FROZEN") {
+      ctx.drawImage(this.paperBuf, 0, 0);
+    }
+    if (this.state === "TRANSITION") {
+      ctx.drawImage(this.textBuf, 0, 0);
     }
 
-    // Draw sand grains
-    for (const p of this.particles) {
-      const { r, g, b } = p.color;
-      ctx.fillStyle = `rgba(${r},${g},${b},${p.alpha})`;
-      ctx.fillRect(p.x, p.y, p.size, p.size);
-    }
-
-    // Soft cursor glow while swarming
-    if ((this.state === "FOLLOW" || this.state === "BURST") && this.hasMouse) {
-      const mx = this.mouse.x, my = this.mouse.y;
-      const grd = ctx.createRadialGradient(mx, my, 0, mx, my, 70);
-      grd.addColorStop(0, "rgba(96,165,250,0.14)");
-      grd.addColorStop(1, "rgba(96,165,250,0)");
-      ctx.beginPath();
-      ctx.arc(mx, my, 70, 0, Math.PI * 2);
-      ctx.fillStyle = grd;
-      ctx.fill();
+    for (const pt of this.particles) {
+      if (pt.alpha <= 0.01) continue;
+      ctx.fillStyle = `rgba(${pt.r},${pt.g},${pt.b},${pt.alpha})`;
+      ctx.fillRect(pt.x, pt.y, pt.size, pt.size);
     }
   }
 
@@ -309,9 +601,7 @@ class PaperParticleSystem {
   }
 
   start() { if (!this.raf) this.loop(); }
-
-  stop() { if (this.raf) { cancelAnimationFrame(this.raf); this.raf = null; } }
-
+  stop()  { if (this.raf) { cancelAnimationFrame(this.raf); this.raf = null; } }
   destroy() {
     this.stop();
     window.removeEventListener("resize", this._onResize);
@@ -320,52 +610,125 @@ class PaperParticleSystem {
 
 
 /* ══════════════════════════════════════════════════════════════════
-   PAGE ROUTING  (SPA: "/" → landing, "/extract" → extractor)
+   PAGE ROUTING & CINEMATIC TRANSITION
 ══════════════════════════════════════════════════════════════════ */
 
 const isExtract = location.pathname.startsWith("/extract");
-
 const landingEl   = document.getElementById("landing-page");
 const extractorEl = document.getElementById("extractor-page");
 
-let landingSystem = null;
-let extractSystem = null;
+let landingSystem   = null;
+let isTransitioning = false;
 
-function attachMouse(system, source) {
-  /* source = an element that spans the full page so we capture all moves */
-  document.body.onmousemove  = (e) => system.trackMouse(e.clientX, e.clientY);
-  document.body.onmouseleave = () => system.leave();
-}
-
-function showLanding() {
-  landingEl.hidden   = false;
-  extractorEl.hidden = true;
+function ensureSystem() {
   if (!landingSystem) {
     landingSystem = new PaperParticleSystem(document.getElementById("paper-canvas"));
     landingSystem.start();
-  } else {
-    landingSystem.start();
-    // Reset to PAGE state so particles re-assemble
-    landingSystem.state = "RETURN";
-    landingSystem.hasMouse = false;
   }
-  if (extractSystem) extractSystem.stop();
-  attachMouse(landingSystem);
+  return landingSystem;
 }
 
-function showExtractor() {
-  landingEl.hidden   = true;
+function attachLandingMouse() {
+  const sys = ensureSystem();
+  document.body.onmousemove  = (e) => sys.trackMouse(e.clientX, e.clientY);
+  document.body.onmouseleave = () => sys.leave();
+}
+
+function restoreLandingDOM() {
+  landingEl.hidden = false;
+  landingEl.classList.remove("is-stationary", "is-capturing");
+  const hero = landingEl.querySelector(".landing-hero");
+  const bar  = landingEl.querySelector(".landing-pill-bar");
+  const foot = landingEl.querySelector(".landing-footer");
+  if (hero) { hero.style.opacity = "1"; hero.style.transform = ""; }
+  if (bar)  bar.style.opacity = "1";
+  if (foot) foot.style.opacity = "1";
+}
+
+function showLanding() {
+  isTransitioning = false;
+  document.body.classList.remove("is-transitioning");
+  extractorEl.hidden = true;
+  extractorEl.style.pointerEvents = "";
+  extractorEl.style.opacity = "";
+  restoreLandingDOM();
+  const sys = ensureSystem();
+  sys.resetToSolid();
+  sys.start();
+  attachLandingMouse();
+}
+
+function showExtractorImmediate() {
+  isTransitioning = false;
+  document.body.classList.remove("is-transitioning");
+  landingEl.hidden = true;
   extractorEl.hidden = false;
-  if (!extractSystem) {
-    extractSystem = new PaperParticleSystem(document.getElementById("extract-canvas"));
-    extractSystem.start();
-  } else {
-    extractSystem.start();
-    extractSystem.state = "RETURN";
-    extractSystem.hasMouse = false;
-  }
-  if (landingSystem) landingSystem.stop();
-  attachMouse(extractSystem);
+  extractorEl.style.pointerEvents = "auto";
+  extractorEl.style.opacity = "1";
+  document.querySelectorAll("#extractor-page .glass-panel, #extractor-page .extract-pill-bar, #extractor-page .extract-footer")
+    .forEach((p) => { p.style.clipPath = "none"; p.style.opacity = "1"; });
+  const sys = ensureSystem();
+  sys.freeze();
+}
+
+function runCinematicTransition(afterComplete) {
+  if (isTransitioning) return;
+  isTransitioning = true;
+  document.body.classList.add("is-transitioning");
+
+  const sys = ensureSystem();
+
+  const prepareExtractor = () => {
+    extractorEl.hidden = false;
+    extractorEl.style.pointerEvents = "none";
+    extractorEl.style.opacity = "0";
+    document.querySelectorAll("#extractor-page .glass-panel, #extractor-page .extract-pill-bar, #extractor-page .extract-footer")
+      .forEach((p) => {
+        p.style.clipPath = "inset(50% 42% 50% 42% round 18px)";
+        p.style.opacity = "0";
+      });
+  };
+
+  const getExtractorTargets = () => {
+    const targets = [];
+    const panels = document.querySelectorAll("#extractor-page .glass-panel, #extractor-page .extract-pill-bar, #extractor-page .extract-footer");
+    panels.forEach((panel) => {
+      const r = panel.getBoundingClientRect();
+      if (!r.width || !r.height) return;
+      const count = panel.classList.contains("glass-panel") ? 1800 : 600;
+      for (let i = 0; i < count; i++) {
+        const edge = Math.random() < 0.45;
+        let tx, ty;
+        if (edge) {
+          const s = Math.floor(Math.random() * 4);
+          if (s === 0)      { tx = r.left + Math.random() * r.width; ty = r.top + Math.random() * 6; }
+          else if (s === 1) { tx = r.right - Math.random() * 6; ty = r.top + Math.random() * r.height; }
+          else if (s === 2) { tx = r.left + Math.random() * r.width; ty = r.bottom - Math.random() * 6; }
+          else              { tx = r.left + Math.random() * 6; ty = r.top + Math.random() * r.height; }
+        } else {
+          tx = r.left + Math.random() * r.width;
+          ty = r.top  + Math.random() * r.height;
+        }
+        targets.push({ x: tx, y: ty });
+      }
+    });
+    return targets;
+  };
+
+  const onComplete = () => {
+    isTransitioning = false;
+    document.body.classList.remove("is-transitioning");
+    // Hide landing page completely so no background text bleeds behind extractor
+    landingEl.hidden = true;
+    extractorEl.style.pointerEvents = "auto";
+    extractorEl.style.opacity = "1";
+    document.querySelectorAll("#extractor-page .glass-panel, #extractor-page .extract-pill-bar, #extractor-page .extract-footer")
+      .forEach((p) => { p.style.clipPath = "none"; p.style.opacity = "1"; });
+    history.pushState({}, "", "/extract");
+    if (afterComplete) afterComplete();
+  };
+
+  sys.startTransition(landingEl, prepareExtractor, getExtractorTargets, onComplete);
 }
 
 /* SPA navigation */
@@ -375,10 +738,12 @@ document.addEventListener("click", (e) => {
   const href = a.getAttribute("href");
   if (href === "/extract") {
     e.preventDefault();
-    history.pushState({}, "", "/extract");
-    showExtractor();
+    if (isTransitioning) return;
+    if (!extractorEl.hidden) return;
+    runCinematicTransition();
   } else if (href === "/") {
     e.preventDefault();
+    if (isTransitioning) return;
     history.pushState({}, "", "/");
     showLanding();
     run = null; generation = 0;
@@ -386,7 +751,8 @@ document.addEventListener("click", (e) => {
 });
 
 window.addEventListener("popstate", () => {
-  if (location.pathname.startsWith("/extract")) showExtractor();
+  if (isTransitioning) return;
+  if (location.pathname.startsWith("/extract")) showExtractorImmediate();
   else showLanding();
 });
 
@@ -411,7 +777,7 @@ getL("landing-queue-btn")?.addEventListener("click", async () => {
       const row     = element("li");
       const control = button(item.filename, () => {
         history.pushState({}, "", "/extract");
-        showExtractor();
+        showExtractorImmediate();
         setTimeout(() => select(item.id), 60);
       }, "plain");
       row.append(control, element("small", (item.deferred ? "Deferred" : labels[item.status]) +
@@ -426,7 +792,7 @@ getL("landing-demo-btn")?.addEventListener("click", async () => {
   const control = getL("landing-demo-btn");
   control.disabled = true;
   history.pushState({}, "", "/extract");
-  showExtractor();
+  showExtractorImmediate();
   const form = new FormData();
   form.set("request_id", crypto.randomUUID());
   try {
@@ -640,7 +1006,7 @@ async function poll(current) {
 ══════════════════════════════════════════════════════════════════ */
 
 if (isExtract || run) {
-  showExtractor();
+  showExtractorImmediate();
   if (run) setTimeout(() => select(run), 60);
 } else {
   showLanding();
