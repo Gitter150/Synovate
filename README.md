@@ -8,7 +8,7 @@ Synovate is a local synopsis-review workspace for undergraduate CSE projects. Up
 
 Run the setup commands from this workspace in PowerShell.
 
-```powershell
+```powershell 
 python -m pip install uv
 python -m uv sync --locked --python 3.13
 .\.venv\Scripts\synovate.exe doctor
