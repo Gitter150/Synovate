@@ -1,4 +1,4 @@
-import {renderProgress, renderReport, element, button, labels} from "./views.js";
+import {renderLoading, renderProgress, renderReport, element, button, labels, statusTone} from "./views.js";
 
 const get = (id) => document.getElementById(id);
 let file;
@@ -82,7 +82,7 @@ function select(id, reused = false) {
   showAvailable = false;
   history.replaceState(null, "", "/?run=" + run);
   showQueue(false);
-  get("progress").replaceChildren(element("h1", "Loading evaluation"));
+  renderLoading(get("progress"));
   display("progress");
   poll(++generation);
 }
@@ -141,9 +141,15 @@ get("queue").addEventListener("click", async () => {
     const list = element("ul", "", "queue-list");
     for (const item of items) {
       const row = element("li");
+      if (item.id === run) row.classList.add("queue-active");
       const control = button(item.filename, () => select(item.id), "plain");
-      row.append(control, element("small", (item.deferred ? "Deferred" : labels[item.status]) +
-        (item.demo ? " · Offline demo" : "")));
+      if (item.id === run) control.setAttribute("aria-current", "true");
+      const meta = element("span", "", "queue-meta");
+      const labelText = item.deferred ? "Deferred" : (labels[item.status] || item.status);
+      const tone = item.deferred ? "caution" : statusTone(item.status);
+      meta.append(element("span", labelText, "result-badge tone-" + tone));
+      if (item.demo) meta.append(element("small", "Demo"));
+      row.append(control, meta);
       list.append(row);
     }
     panel.lastChild.replaceWith(items.length ? list : element("p", "No evaluations yet.", "muted"));
@@ -173,8 +179,9 @@ async function poll(current) {
     const data = await api("/api/evaluations/" + id);
     if (current !== generation) return;
     const results = data.status === "completed" || showAvailable;
-    const key = [data.updated, data.status, data.pending_action, data.sources_found, data.sources_inspected,
-      data.formats.join(), data.usage.model_attempts, results ? "" : Math.floor((data.server_time - data.created) / 60)].join("|");
+    const key = [data.updated, data.status, data.stage, data.current_pass, data.reading_progress?.pages_inspected,
+      data.pending_action, data.sources_found, data.sources_inspected, data.formats.join(),
+      data.usage.model_attempts, results ? "" : Math.floor((data.server_time - data.created) / 60)].join("|");
     if (view !== (results ? "results" : "progress") || key !== revision) {
       if (results) {
         const report = await api("/api/evaluations/" + id + "/report");
@@ -197,4 +204,3 @@ async function poll(current) {
   if (current === generation) timer = setTimeout(() => poll(current), 2000);
 }
 if (run) select(run);
-
