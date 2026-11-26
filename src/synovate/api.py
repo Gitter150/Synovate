@@ -179,6 +179,10 @@ def create_app(settings=None):
     def index():
         return FileResponse(STATIC / "index.html")
 
+    @app.get("/extract")
+    def extract():
+        return FileResponse(STATIC / "index.html")
+
     @app.get("/api/queue")
     def queue():
         with store.db() as db:
