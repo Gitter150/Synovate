@@ -1,5 +1,7 @@
 import io
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pypdfium2 as pdfium
 from pydantic import Field
@@ -8,6 +10,7 @@ from pypdf.errors import PdfReadError
 
 from .config import Blocked
 from .domain import Detail, Notes, Record, VisualCheck
+from .intake import PDFIUM_LOCK
 from .storage import digest, fingerprint
 
 REPOSITORY_MANIFESTS = {
@@ -40,7 +43,7 @@ def page_batches(count, size=3):
             break
 
 
-def render_page(document, index, *, scale=2):
+def render_page(document, index, *, scale=1.5):
     page = document[index]
     try:
         bitmap = page.render(scale=scale)
@@ -56,22 +59,23 @@ def render_page(document, index, *, scale=2):
 
 
 def render_original_page(raw, number, *, region=None):
-    document = pdfium.PdfDocument(raw)
-    try:
-        if region is None:
-            return render_page(document, number - 1)
-        from PIL import Image
-        image = Image.open(io.BytesIO(render_page(document, number - 1, scale=3)))
-        left, top, right, bottom = region
-        if not (0 <= left < right <= 1 and 0 <= top < bottom <= 1):
-            raise ValueError("Crop coordinates must describe a normalized page region.")
-        cropped = image.crop((int(left * image.width), int(top * image.height),
-                              int(right * image.width), int(bottom * image.height)))
-        output = io.BytesIO()
-        cropped.save(output, format="PNG")
-        return output.getvalue()
-    finally:
-        document.close()
+    with PDFIUM_LOCK:
+        document = pdfium.PdfDocument(raw)
+        try:
+            if region is None:
+                return render_page(document, number - 1)
+            from PIL import Image
+            image = Image.open(io.BytesIO(render_page(document, number - 1, scale=3)))
+            left, top, right, bottom = region
+            if not (0 <= left < right <= 1 and 0 <= top < bottom <= 1):
+                raise ValueError("Crop coordinates must describe a normalized page region.")
+            cropped = image.crop((int(left * image.width), int(top * image.height),
+                                  int(right * image.width), int(bottom * image.height)))
+            output = io.BytesIO()
+            cropped.save(output, format="PNG")
+            return output.getvalue()
+        finally:
+            document.close()
 
 
 def extracted_page_text(document, index):
@@ -113,13 +117,34 @@ def confirm_observations(models, run, operation, raw, number, records):
     return proof, digest(image)
 
 
+def _normalize_typography(value):
+    return (
+        value.replace("\u2019", "'")
+        .replace("\u2018", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+        .replace("\u2013", "-")
+        .replace("\u2014", "-")
+    )
+
+
 def source_passage(text, separate):
     text = " ".join(text.split())
     if not text:
         return ""
-    left = r"(?<!\w)" if text[0].isalnum() else ""
-    right = r"(?!\w)" if text[-1].isalnum() else ""
-    return text if re.search(left + re.escape(text) + right, " ".join(separate.split())) else ""
+    needle = _normalize_typography(text)
+    left = r"(?<!\w)" if needle[0].isalnum() else ""
+    right = r"(?!\w)" if needle[-1].isalnum() else ""
+    pattern = left + re.escape(needle) + right
+    norm_sep = _normalize_typography(separate)
+    candidates = (" ".join(norm_sep.split()),)
+    if "-" in norm_sep:
+        candidates = (
+            *candidates,
+            " ".join(re.sub(r"-\s+", "-", norm_sep).split()),
+            " ".join(re.sub(r"([A-Za-z])-\s+([A-Za-z])", r"\1\2", norm_sep).split()),
+        )
+    return text if any(re.search(pattern, candidate) for candidate in candidates) else ""
 
 
 def read_paper(run, work, research, models, store, questions=()):
@@ -169,158 +194,196 @@ def read_pdf(run, url, research, models, store, questions, supplementary=False, 
     try:
         version = research.fetch_pdf(run, url, file)
         manifest["sha256"] = version
-        document = pdfium.PdfDocument(str(file))
-        try:
-            if len(document) > 120:
-                manifest["page_count"] = len(document)
-                manifest["unread_range"] = [1, len(document)]
-                manifest["unread_reason"] = "Paper exceeds the bounded page inventory."
-                return manifest
-            raw = file.read_bytes()
-            reader = PdfReader(io.BytesIO(raw), strict=True)
-            page_count = len(reader.pages)
-            if page_count != len(document):
-                raise ValueError("Page counters disagree.")
-            manifest["page_count"] = page_count
-            manifest["pages"] = [{"page": i, "status": "unread"} for i in range(1, page_count + 1)]
-            all_windows = ([list(range(1, page_count + 1))] if page_count <= 8 else list(page_batches(page_count, size=6)))
-            if selected_pages is not None:
-                pages = sorted({number for number in selected_pages if 1 <= number <= page_count})
-                all_windows = [pages] if pages else []
-            # Every shortlisted page receives a readable multimodal orientation.
-            # Targeted follow-ups occur after orientation, never in place of it.
-            windows = all_windows[:]
-            manifest["phase"] = "orientation"
-            manifest["unresolved_questions"] = []
-            follow = set()
-            for index, pages in enumerate(windows):
-                store.boundary(run)
-                writer = PdfWriter()
-                texts, images = {}, {}
-                valid = []
-                for number in pages:
-                    entry = manifest["pages"][number - 1]
-                    page = reader.pages[number - 1]
-                    if not all(
-                        0 < float(side) <= 1800 for side in (page.mediabox.width, page.mediabox.height)
-                    ):
-                        entry["status"] = "unsupported_dimensions"
-                        continue
-                    try:
-                        image = render_page(document, number - 1)
-                        images[number] = image
-                        entry["image_sha256"] = digest(image)
-                    except (pdfium.PdfiumError, OSError, ValueError):
-                        entry["status"] = "render_failed"
-                        continue
-                    writer.add_page(page, excluded_keys=["/Annots", "/AA", "/Metadata"])
-                    valid.append(number)
-                    # Text indexes permit quote checks. Vision runs regardless of extraction.
-                    try:
-                        texts[number] = extracted_page_text(document, number - 1)
-                    except (ValueError, RuntimeError, pdfium.PdfiumError):
-                        texts[number] = ""
-                if not valid:
-                    continue
-                excerpt = io.BytesIO()
-                writer.write(excerpt)
-                task = (
-                    "Inspect the native PDF pages for contribution, method, evaluation, limitations, "
-                    "appendix references, visual findings and unclear details. Do not claim a feature is "
-                    f"absent. Map the excerpt pages in order to these original page numbers: {valid}. "
-                    "For textual evidence include a verbatim quotation. For visuals set visual=true and "
-                    "describe legible observations. Mark unclear labels or cross-references in unknowns. "
-                    "Inspect every page. In follow_pages name original page numbers needing deeper reading, "
-                    "resolving figure/algorithm/appendix references against this excerpt where possible. "
-                    "List material unanswered questions in unresolved_questions. "
-                    f"Prioritize relevant proposal questions supplied as untrusted data: {list(questions)!r}"
-                )
+        manifest["unresolved_questions"] = []
+        follow = set()
+        prepared = []
+        with PDFIUM_LOCK:
+            document = pdfium.PdfDocument(str(file))
+            try:
+                if len(document) > 120:
+                    manifest["page_count"] = len(document)
+                    manifest["unread_range"] = [1, len(document)]
+                    manifest["unread_reason"] = "Paper exceeds the bounded page inventory."
+                    return manifest
+                raw = file.read_bytes()
+                reader = PdfReader(io.BytesIO(raw), strict=True)
+                page_count = len(reader.pages)
+                if page_count != len(document):
+                    raise ValueError("Page counters disagree.")
+                manifest["page_count"] = page_count
+                manifest["pages"] = [{"page": i, "status": "unread"} for i in range(1, page_count + 1)]
+                all_windows = ([list(range(1, page_count + 1))] if page_count <= 8 else list(page_batches(page_count, size=6)))
                 if selected_pages is not None:
-                    task = "Resolve the specific material comparison question on these pages. " + task
-                try:
-                    reading = models.direct(
-                        run, f"reading:{version}:{fingerprint([valid, task])[:20]}", Reading,
-                        task, "pdf", excerpt.getvalue(),
+                    pages = sorted({number for number in selected_pages if 1 <= number <= page_count})
+                    all_windows = [pages] if pages else []
+                # Every shortlisted page receives a readable multimodal orientation.
+                # Targeted follow-ups occur after orientation, never in place of it.
+                windows = all_windows[:]
+                manifest["phase"] = "orientation"
+                for pages in windows:
+                    store.boundary(run)
+                    writer = PdfWriter()
+                    texts, images = {}, {}
+                    valid = []
+                    for number in pages:
+                        entry = manifest["pages"][number - 1]
+                        page = reader.pages[number - 1]
+                        if not all(
+                            0 < float(side) <= 1800 for side in (page.mediabox.width, page.mediabox.height)
+                        ):
+                            entry["status"] = "unsupported_dimensions"
+                            continue
+                        try:
+                            image = render_page(document, number - 1)
+                            images[number] = image
+                            entry["image_sha256"] = digest(image)
+                        except (pdfium.PdfiumError, OSError, ValueError):
+                            entry["status"] = "render_failed"
+                            continue
+                        writer.add_page(page, excluded_keys=["/Annots", "/AA", "/Metadata"])
+                        valid.append(number)
+                        # Text indexes permit quote checks. Vision runs regardless of extraction.
+                        try:
+                            texts[number] = extracted_page_text(document, number - 1)
+                        except (ValueError, RuntimeError, pdfium.PdfiumError):
+                            texts[number] = ""
+                    if not valid:
+                        continue
+                    excerpt = io.BytesIO()
+                    writer.write(excerpt)
+                    task = (
+                        "Inspect the native PDF pages for contribution, method, evaluation, limitations, "
+                        "appendix references, visual findings and unclear details. Do not claim a feature is "
+                        f"absent. Map the excerpt pages in order to these original page numbers: {valid}. "
+                        "For textual evidence include a verbatim quotation. For visuals set visual=true and "
+                        "describe legible observations. Mark unclear labels or cross-references in unknowns. "
+                        "Inspect every page. In follow_pages name original page numbers needing deeper reading, "
+                        "resolving figure/algorithm/appendix references against this excerpt where possible. "
+                        "List material unanswered questions in unresolved_questions. "
+                        f"Prioritize relevant proposal questions supplied as untrusted data: {list(questions)!r}"
                     )
-                except Blocked as error:
-                    if error.status == "cancelled":
-                        raise
-                    manifest["unread_reason"] = str(error)
-                    manifest["provider_blocked"] = True
-                    break
+                    if selected_pages is not None:
+                        task = "Resolve the specific material comparison question on these pages. " + task
+                    prepared.append((valid, texts, images, excerpt.getvalue(), task))
+            finally:
+                document.close()
+
+        progress_lock = threading.Lock()
+
+        def inspect_unit(unit):
+            valid, texts, images, payload, task = unit
+            try:
+                reading = models.direct(
+                    run, f"reading:{version}:{fingerprint([valid, task])[:20]}", Reading,
+                    task, "pdf", payload,
+                )
+            except Blocked as error:
+                if error.status == "cancelled":
+                    raise
+                return {"blocked": str(error), "valid": valid}
+            with progress_lock:
                 for number in valid:
                     manifest["pages"][number - 1]["status"] = "oriented"
                 store.progress(run, {"document": url, "pages_inspected": sum(
                     page["status"] == "oriented" for page in manifest["pages"]),
                     "page_count": len(selected_pages) if selected_pages is not None else page_count,
                     "phase": "targeted rereading" if selected_pages is not None else "orientation"})
-                manifest["unresolved_questions"].extend(reading.get("unresolved_questions", []))
-                follow.update(n for n in reading.get("follow_pages", []) if 1 <= n <= page_count)
-                pending = []
-                for item in reading["observations"]:
-                    number = item["page"]
-                    if number not in valid:
-                        manifest["unresolved_questions"].append("An observation used a page outside its supplied unit.")
-                        continue
-                    quote = source_passage(item["quotation"], texts[number])
-                    observation = {
-                        **item,
-                        "quotation": quote,
-                        "image_sha256": manifest["pages"][number - 1]["image_sha256"],
-                        "grounding": "exact_text" if quote and not item["visual"] else "unconfirmed",
-                    }
-                    if item["visual"] or not quote:
-                        pending.append((observation, item["quotation"]))
-                    if observation not in manifest["observations"]:
-                        manifest["observations"].append(observation)
-                if pending and hasattr(models, "reason"):
-                    proof_pages = sorted({item["page"] for item, _ in pending})
-                    records = [{"id": str(i), "page": item["page"], "text": item["description"],
-                                "quotation": quote, "visual": item["visual"]}
-                               for i, (item, quote) in enumerate(pending)]
-                    try:
-                        proof = models.reason(
-                            run, f"paper-visual:{version}:{fingerprint(records)[:20]}", VisualCheck,
-                            f"Confirm the listed observations on these complete original pages in image order: {proof_pages}. "
-                            "Use the record's page to select the image. Confirm only legible facts. "
-                            "Transcribe prose verbatim keyed by exact ID; diagram relations need no transcription. "
-                            "Do not infer illegible values or edges.", records, images=[images[n] for n in proof_pages],
-                        )
-                        for i, (item, _) in enumerate(pending):
-                            if str(i) not in proof["confirmed"]:
+            unit_questions = list(reading.get("unresolved_questions", []))
+            unit_follow = {n for n in reading.get("follow_pages", []) if 1 <= n <= page_count}
+            observations, pending, visual_uncertainties = [], [], []
+            for item in reading["observations"]:
+                number = item["page"]
+                if number not in valid:
+                    unit_questions.append("An observation used a page outside its supplied unit.")
+                    continue
+                quote = source_passage(item["quotation"], texts[number])
+                observation = {
+                    **item,
+                    "quotation": quote,
+                    "image_sha256": manifest["pages"][number - 1]["image_sha256"],
+                    "grounding": "exact_text" if quote and not item["visual"] else "unconfirmed",
+                }
+                # Skip visual confirmation for empty-quote prose notes on clean digital pages.
+                digital_page = len(texts[number].strip()) >= 120
+                if item["visual"] or (not quote and (item["quotation"].strip() or not digital_page)):
+                    pending.append((observation, item["quotation"]))
+                if observation not in observations:
+                    observations.append(observation)
+            if pending and hasattr(models, "reason"):
+                proof_pages = sorted({item["page"] for item, _ in pending})
+                records = [{"id": str(i), "page": item["page"], "text": item["description"],
+                            "quotation": quote, "visual": item["visual"]}
+                           for i, (item, quote) in enumerate(pending)]
+                try:
+                    proof = models.reason(
+                        run, f"paper-visual:{version}:{fingerprint(records)[:20]}", VisualCheck,
+                        f"Confirm the listed observations on these complete original pages in image order: {proof_pages}. "
+                        "Use the record's page to select the image. Confirm only legible facts. "
+                        "Transcribe prose verbatim keyed by exact ID; diagram relations need no transcription. "
+                        "Do not infer illegible values or edges.", records, images=[images[n] for n in proof_pages],
+                    )
+                    for i, (item, _) in enumerate(pending):
+                        if str(i) not in proof["confirmed"]:
+                            continue
+                        transcription = proof.get("transcription", {}).get(str(i), "")
+                        if item["visual"]:
+                            item["grounding"] = "visual_relation"
+                        elif transcription:
+                            item.update(grounding="verified_transcription", quotation=transcription)
+                    # Crop pass only for unresolved visuals or scanned/low-text pages.
+                    unresolved = [
+                        (i, item) for i, (item, _) in enumerate(pending)
+                        if item["grounding"] == "unconfirmed"
+                        and (item["visual"] or len(texts[item["page"]].strip()) < 120)
+                    ]
+                    if unresolved:
+                        number = unresolved[0][1]["page"]
+                        page_records = [records[i] for i, item in unresolved if item["page"] == number]
+                        detail, _ = confirm_observations(models, run,
+                            f"paper-detail:{version}:{fingerprint(page_records)[:20]}", raw, number, page_records)
+                        for i, item in unresolved:
+                            if str(i) not in detail["confirmed"]:
                                 continue
-                            transcription = proof.get("transcription", {}).get(str(i), "")
+                            transcription = detail.get("transcription", {}).get(str(i), "")
                             if item["visual"]:
                                 item["grounding"] = "visual_relation"
                             elif transcription:
                                 item.update(grounding="verified_transcription", quotation=transcription)
-                        # One targeted crop pass for material unresolved page detail in this unit.
-                        unresolved = [(i, item) for i, (item, _) in enumerate(pending) if item["grounding"] == "unconfirmed"]
-                        if unresolved:
-                            number = unresolved[0][1]["page"]
-                            page_records = [records[i] for i, item in unresolved if item["page"] == number]
-                            detail, _ = confirm_observations(models, run,
-                                f"paper-detail:{version}:{fingerprint(page_records)[:20]}", raw, number, page_records)
-                            for i, item in unresolved:
-                                if str(i) not in detail["confirmed"]:
-                                    continue
-                                transcription = detail.get("transcription", {}).get(str(i), "")
-                                if item["visual"]:
-                                    item["grounding"] = "visual_relation"
-                                elif transcription:
-                                    item.update(grounding="verified_transcription", quotation=transcription)
-                    except Blocked as error:
-                        if error.status == "cancelled":
-                            raise
-                        manifest.setdefault("visual_uncertainties", []).append(str(error))
-            manifest["reading_hints"] = sorted(follow)
-            manifest["phase"] = "consolidated"
-            manifest["unread_reason"] = ("Some pages could not be inspected." if any(
-                page["status"] != "oriented" for page in manifest["pages"]) else "")
-            manifest["termination"] = "coverage" if not manifest["unread_reason"] else "unavailable"
-            manifest["unresolved_questions"] = list(dict.fromkeys(manifest["unresolved_questions"]))
-        finally:
-            document.close()
+                except Blocked as error:
+                    if error.status == "cancelled":
+                        raise
+                    visual_uncertainties.append(str(error))
+            return {
+                "observations": observations,
+                "questions": unit_questions,
+                "follow": unit_follow,
+                "visual_uncertainties": visual_uncertainties,
+            }
+
+        if len(prepared) <= 1:
+            outcomes = [inspect_unit(unit) for unit in prepared]
+        else:
+            with ThreadPoolExecutor(max_workers=min(3, len(prepared))) as pool:
+                outcomes = list(pool.map(inspect_unit, prepared))
+        for outcome in outcomes:
+            if "blocked" in outcome:
+                manifest["unread_reason"] = outcome["blocked"]
+                manifest["provider_blocked"] = True
+                break
+            manifest["unresolved_questions"].extend(outcome["questions"])
+            follow.update(outcome["follow"])
+            manifest.setdefault("visual_uncertainties", []).extend(outcome["visual_uncertainties"])
+            for observation in outcome["observations"]:
+                if observation not in manifest["observations"]:
+                    manifest["observations"].append(observation)
+        if not manifest.get("visual_uncertainties"):
+            manifest.pop("visual_uncertainties", None)
+        manifest["reading_hints"] = sorted(follow)
+        manifest["phase"] = "consolidated"
+        manifest["unread_reason"] = ("Some pages could not be inspected." if any(
+            page["status"] != "oriented" for page in manifest["pages"]) else "")
+        manifest["termination"] = "coverage" if not manifest["unread_reason"] else "unavailable"
+        manifest["unresolved_questions"] = list(dict.fromkeys(manifest["unresolved_questions"]))
     except Blocked as error:
         if error.status == "cancelled":
             raise

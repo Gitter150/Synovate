@@ -6,7 +6,7 @@ from pypdf import PdfReader
 from reportlab.pdfgen.canvas import Canvas
 
 from synovate.config import Settings
-from synovate.intake import prepare, proposal_evidence, validate
+from synovate.intake import pdf_text_index, prepare, proposal_evidence, validate
 from synovate.reader import page_batches, read_paper, render_page, source_passage, work_evidence
 from synovate.storage import Store, atomic, digest
 from synovate.workflow import Evaluation
@@ -231,6 +231,9 @@ def test_reader_cache_reuses_only_compatible_questions_and_skips_unread_copy(tmp
 def test_source_citations_preserve_text_boundaries_and_document_access():
     assert not source_passage("adjusted precision", "unadjusted precision was reported")
     assert source_passage("adjusted precision", "the adjusted\nprecision was reported")
+    assert source_passage("the table's end timestamp", "the table\u2019s end timestamp")
+    assert source_passage("calibration threshold", "cal-\nibration threshold")
+    assert source_passage("real-time anomaly", "real-\ntime anomaly")
     work = {"id": "repo", "kind": "repo", "text": "", "version": "commit", "files": [
         {"path": "rust/Cargo.toml", "excerpt": "[package]", "locator": "lines 1–2", "url": "url", "sha": "blob"},
         {"path": "src/main.rs", "excerpt": "fn main() {}", "locator": "lines 1–2", "url": "url", "sha": "source"},
@@ -238,6 +241,73 @@ def test_source_citations_preserve_text_boundaries_and_document_access():
     assert [(row["access"], row["version"], row["blob_sha"]) for row in work_evidence([work])] == [
         ("repository_document", "commit", "blob"), ("code_inspected", "commit", "source"),
     ]
+
+
+def test_clean_digital_prose_skips_crop_cascade_while_visuals_keep_detail(tmp_path, monkeypatch):
+    buffer = io.BytesIO()
+    canvas = Canvas(buffer)
+    canvas.drawString(54, 700, "A " + "clean digital method paragraph describing calibration splits " * 4)
+    canvas.showPage()
+    canvas.save()
+    digital_pdf = buffer.getvalue()
+    store = Store(Settings(tmp_path, {}))
+    run = store.submit("digital", "test.txt", b"synthetic", "txt", "")
+    assert store.claim() == run
+    operations = []
+
+    class Source:
+        def resolve_pdf(self, *_):
+            return ["https://arxiv.org/pdf/2401.00001"]
+
+        def fetch_pdf(self, run, url, file):
+            atomic(file, digital_pdf)
+            return digest(digital_pdf)
+
+    class Model:
+        def direct(self, *args):
+            return {"observations": [
+                {"page": 1, "section": "Abstract", "description": "Prose summary", "quotation": "", "visual": False, "unknowns": []},
+                {"page": 1, "section": "Fig. 1", "description": "System diagram", "quotation": "", "visual": True, "unknowns": []},
+            ]}
+
+        def reason(self, run, operation, schema, task, records, **kwargs):
+            operations.append((operation, [r["id"] for r in records]))
+            return {"confirmed": [], "transcription": {}, "uncertainties": []}
+
+    monkeypatch.setattr("synovate.reader.confirm_observations",
+                        lambda *a, **k: (operations.append((a[2], [r["id"] for r in a[5]])) or
+                                         {"confirmed": ["0"], "transcription": {}, "uncertainties": []}, "img"))
+    manifest = read_paper(run, {"id": f"{run}:work"}, Source(), Model(), store)
+    assert len(operations) == 2
+    assert operations[0][0].startswith("paper-visual:") and operations[0][1] == ["0"]
+    assert operations[1][0].startswith("paper-detail:") and operations[1][1] == ["0"]
+    assert manifest["observations"][1]["grounding"] == "visual_relation"
+
+
+def test_concurrent_read_paper_and_pdf_index_stay_safe(tmp_path, vector_pdf):
+    from concurrent.futures import ThreadPoolExecutor
+
+    store = Store(Settings(tmp_path, {}))
+    run = store.submit("concurrent", "test.txt", b"synthetic", "txt", "")
+    assert store.claim() == run
+
+    class Source:
+        def resolve_pdf(self, work_run, work):
+            return [f"https://arxiv.org/pdf/{work['id'].split(':')[-1]}"]
+
+        def fetch_pdf(self, work_run, url, file):
+            atomic(file, vector_pdf)
+            return digest(vector_pdf)
+
+    class Model:
+        def direct(self, *args):
+            return {"observations": []}
+
+    works = [{"id": f"{run}:w{i}"} for i in range(4)]
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        manifests = list(pool.map(lambda w: read_paper(run, w, Source(), Model(), store), works))
+    assert all(not m["unread_reason"] and len(m["pages"]) == 5 for m in manifests)
+    assert len(pdf_text_index(vector_pdf)) == 5
 
 
 def test_unavailable_first_readme_does_not_skip_repository_inspection(tmp_path, monkeypatch):

@@ -329,6 +329,28 @@ class Store:
                     "UPDATE stages SET completed=COALESCE(completed,?) WHERE evaluation=? AND name=?",
                     (now, evaluation, name),
                 )
+            history_row = db.execute(
+                "SELECT output FROM operations WHERE evaluation=? AND name='stage_history'",
+                (evaluation,),
+            ).fetchone()
+            history = json.loads(history_row[0]) if history_row else []
+            if complete:
+                target = next(
+                    (entry for entry in reversed(history) if entry["stage"] == name and entry["completed"] is None),
+                    None,
+                )
+                if target is not None:
+                    target["completed"] = now
+                else:
+                    visits = sum(1 for entry in history if entry["stage"] == name) + 1
+                    history.append({"stage": name, "pass": visits, "started": now, "completed": now})
+            elif not (history and history[-1]["stage"] == name and history[-1]["completed"] is None):
+                visits = sum(1 for entry in history if entry["stage"] == name and entry["completed"] is not None) + 1
+                history.append({"stage": name, "pass": visits, "started": now, "completed": None})
+            db.execute(
+                "INSERT OR REPLACE INTO operations VALUES(?,?,?)",
+                (evaluation, "stage_history", json.dumps(history, ensure_ascii=False)),
+            )
 
     def finish(self, evaluation, status, message=None, retry_at=0):
         with self.db(True) as db:

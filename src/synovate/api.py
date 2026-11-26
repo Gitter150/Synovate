@@ -44,7 +44,8 @@ def status(store, run):
         }
         coverage = db.execute(
             """SELECT name,output FROM operations WHERE evaluation=?
-                                 AND (name LIKE 'search:%' OR name LIKE 'works:%')""",
+                                 AND (name LIKE 'search:%' OR name LIKE 'works:%'
+                                      OR name LIKE 'refinement:%' OR name='stage_history')""",
             (run,),
         ).fetchall()
         usage = db.execute(
@@ -63,22 +64,74 @@ def status(store, run):
             (run,),
         ).fetchone()
         owner = db.execute("SELECT owner FROM queue_slot").fetchone()[0]
-    found, inspected = set(), 0
+    found, inspected, stage_history, refinements = set(), 0, [], {}
     for record in coverage:
         result = json.loads(record["output"])
-        if "works" in result:
-            found.update(work["keys"][0] for work in result["works"])
-        if "selected" in result:
-            inspected = max(
-                inspected,
-                sum(
-                    bool(
-                        work.get("readme")
-                        or work.get("reading", {}).get("observations")
-                    )
-                    for work in result["selected"]
-                ),
-            )
+        if record["name"] == "stage_history":
+            stage_history = result
+        elif record["name"].startswith("refinement:"):
+            refinements[int(record["name"].split(":")[1])] = result
+        elif isinstance(result, dict):
+            if "works" in result:
+                found.update(work["keys"][0] for work in result["works"])
+            if "selected" in result:
+                inspected = max(
+                    inspected,
+                    sum(
+                        bool(
+                            work.get("readme")
+                            or work.get("reading", {}).get("observations")
+                        )
+                        for work in result["selected"]
+                    ),
+                )
+    sequence = list(STAGES)
+    loop_stages = ("discover", "acquire", "compare")
+    entries_by_stage = {key: [item for item in stage_history if item["stage"] == key] for key in STAGES}
+    max_refinement = max(refinements, default=0)
+    active_stage = row["stage"] if row["status"] in ("running", "waiting_retry", "needs_input", "failed") else None
+    current_pass = max(
+        [item["pass"] for item in stage_history if item["stage"] in loop_stages]
+        + ([1 + max_refinement] if refinements else [1]),
+    )
+    active_loop_pass = (
+        (entries_by_stage[active_stage][-1]["pass"] if entries_by_stage[active_stage] else max(1, 1 + max_refinement))
+        if active_stage in loop_stages
+        else 0
+    )
+    stage_rows = []
+    for key, label in STAGES.items():
+        started = stages.get(key, {}).get("started")
+        completed = stages.get(key, {}).get("completed")
+        entries = entries_by_stage[key]
+        visits = len(entries) if entries else (1 if started else 0)
+        latest_pass = entries[-1]["pass"] if entries else (
+            1 + max_refinement if (key in loop_stages and max_refinement and (completed or row["stage"] == key))
+            else (1 if started else 0)
+        )
+        completed_pass = max((item["pass"] for item in entries if item["completed"] is not None), default=(1 if completed else 0))
+        queued_repass = bool(
+            active_stage in loop_stages
+            and key in loop_stages
+            and sequence.index(key) > sequence.index(active_stage)
+            and active_loop_pass > completed_pass
+        )
+        stage_rows.append(
+            {
+                "id": key,
+                "label": label,
+                "started": started,
+                "completed": completed,
+                "pass": latest_pass,
+                "visits": visits,
+                "completed_pass": completed_pass,
+                "revisiting": latest_pass > 1,
+                "queued_repass": queued_repass,
+                "last_started": entries[-1]["started"] if entries else started,
+                "last_completed": entries[-1]["completed"] if entries else completed,
+            }
+        )
+    latest_ref = refinements[max_refinement] if refinements else None
     fields = (
         "id",
         "filename",
@@ -103,15 +156,27 @@ def status(store, run):
         "formats": [fmt for fmt in formats if read_artifact(store, run, fmt) is not None],
         "has_report": store.result(run, "report") is not None or bool(row["error"]),
         "reading_progress": store.result(run, "reading_progress") if row["stage"] in ("acquire", "compare", "counter") else None,
-        "stages": [
+        "current_pass": current_pass,
+        "refinement": (
             {
-                "id": key,
-                "label": label,
-                "started": stages.get(key, {}).get("started"),
-                "completed": stages.get(key, {}).get("completed"),
+                "pass": max_refinement + 1,
+                "query_count": len(latest_ref),
+                "queries": [{"source": item.get("source"), "terms": item.get("terms")} for item in latest_ref[:4]],
             }
-            for key, label in STAGES.items()
+            if latest_ref
+            else None
+        ),
+        "stage_history": [
+            {
+                "id": item["stage"],
+                "label": STAGES.get(item["stage"], item["stage"]),
+                "pass": item["pass"],
+                "started": item["started"],
+                "completed": item["completed"],
+            }
+            for item in stage_history
         ],
+        "stages": stage_rows,
     }
 
 

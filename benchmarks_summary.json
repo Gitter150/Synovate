@@ -1,0 +1,236 @@
+[
+  {
+    "evaluation_id": "dd3060287e234404801d927b34b00bff",
+    "filename": "synopsis-01.pdf",
+    "status": "completed",
+    "stage": "report",
+    "verdict": "acceptable",
+    "expected_verdict": "acceptable",
+    "verdict_match": true,
+    "duration_seconds": 274.6,
+    "attempts_count": 36,
+    "total_tokens": 78983,
+    "cost_usd": 0.0126,
+    "artifacts": {
+      "docx": {
+        "path": "C:\\Users\\Chinmay Panghri\\Desktop\\Synovate\\data\\evaluations\\dd3060287e234404801d927b34b00bff\\report\\v1\\report.docx",
+        "size": 54152,
+        "sha256": "4eb213bc809e00ddac168b31cf944cf88c992902b96515fd0ae37223108e152a"
+      },
+      "pdf": {
+        "path": "C:\\Users\\Chinmay Panghri\\Desktop\\Synovate\\data\\evaluations\\dd3060287e234404801d927b34b00bff\\report\\v1\\report.pdf",
+        "size": 50564,
+        "sha256": "257048cd872a0ed07a4099128489af1d1cf4a25369a46fff80e6b145fd3b43f6"
+      },
+      "json": {
+        "path": "C:\\Users\\Chinmay Panghri\\Desktop\\Synovate\\data\\evaluations\\dd3060287e234404801d927b34b00bff\\report\\v1\\report.json",
+        "size": 106911,
+        "sha256": "828a31563b04153595f6740125bba7a1ddd5f7c16d8c7b4032d0eb875d16020e"
+      }
+    },
+    "report_title": "ProtocolLens: A Reproducible Workbench for Understanding Time-Series Evaluation",
+    "stages": [
+      {
+        "name": "intake",
+        "started": 1795459660.5215168,
+        "completed": 1795459692.8805506
+      },
+      {
+        "name": "plan",
+        "started": 1795459692.9435503,
+        "completed": 1795459696.8558686
+      },
+      {
+        "name": "discover",
+        "started": 1795459696.920894,
+        "completed": 1795459715.9192674
+      },
+      {
+        "name": "acquire",
+        "started": 1795459715.9901726,
+        "completed": 1795459771.0344393
+      },
+      {
+        "name": "compare",
+        "started": 1795459771.1007707,
+        "completed": 1795459860.20073
+      },
+      {
+        "name": "counter",
+        "started": 1795459861.0355654,
+        "completed": 1795459861.1527088
+      },
+      {
+        "name": "assess",
+        "started": 1795459861.2154047,
+        "completed": 1795459868.402589
+      },
+      {
+        "name": "verify",
+        "started": 1795459868.4669368,
+        "completed": 1795459933.8501835
+      },
+      {
+        "name": "report",
+        "started": 1795459933.912875,
+        "completed": 1795459934.8841546
+      }
+    ]
+  },
+  {
+    "evaluation_id": "c7eac76c6aa14274861d2242190088e9",
+    "filename": "synopsis-02.pdf",
+    "status": "completed",
+    "stage": "report",
+    "verdict": "needs_revision",
+    "expected_verdict": "needs_revision",
+    "verdict_match": true,
+    "duration_seconds": 1117.4,
+    "attempts_count": 42,
+    "total_tokens": 88684,
+    "cost_usd": 0.0477,
+    "artifacts": {
+      "docx": {
+        "path": "C:\\Users\\Chinmay Panghri\\Desktop\\Synovate\\data\\evaluations\\c7eac76c6aa14274861d2242190088e9\\report\\v1\\report.docx",
+        "size": 54254,
+        "sha256": "853d22ba806300952721772d81f4e7d37e92a324c92756c8e53bdfb2f93c68d2"
+      },
+      "pdf": {
+        "path": "C:\\Users\\Chinmay Panghri\\Desktop\\Synovate\\data\\evaluations\\c7eac76c6aa14274861d2242190088e9\\report\\v1\\report.pdf",
+        "size": 48251,
+        "sha256": "cbc75b1843599c221ccf2d1bf8f614f9dcfe4dee753287aa5866d32a4bac9316"
+      },
+      "json": {
+        "path": "C:\\Users\\Chinmay Panghri\\Desktop\\Synovate\\data\\evaluations\\c7eac76c6aa14274861d2242190088e9\\report\\v1\\report.json",
+        "size": 99530,
+        "sha256": "90062ea847b027c483a954b2782dd7327de396d133b1ea384f9b5496826c6815"
+      }
+    },
+    "report_title": "EventScope: A Comparative Dashboard for Time-Series Anomaly Detection",
+    "stages": [
+      {
+        "name": "intake",
+        "started": 1795459936.9097712,
+        "completed": 1795459952.9688506
+      },
+      {
+        "name": "plan",
+        "started": 1795459953.0288615,
+        "completed": 1795459957.903231
+      },
+      {
+        "name": "discover",
+        "started": 1795459957.9679232,
+        "completed": 1795459968.3494568
+      },
+      {
+        "name": "acquire",
+        "started": 1795459968.412824,
+        "completed": 1795459996.2856507
+      },
+      {
+        "name": "compare",
+        "started": 1795459996.347954,
+        "completed": 1795460025.953592
+      },
+      {
+        "name": "counter",
+        "started": 1795460038.462859,
+        "completed": 1795460038.5615542
+      },
+      {
+        "name": "assess",
+        "started": 1795460038.6278813,
+        "completed": 1795460964.201108
+      },
+      {
+        "name": "verify",
+        "started": 1795460964.2636313,
+        "completed": 1795461053.018286
+      },
+      {
+        "name": "report",
+        "started": 1795461053.0792787,
+        "completed": 1795461054.1009252
+      }
+    ]
+  },
+  {
+    "evaluation_id": "4a61f6b40ddb4926ae1c52c55efcc84a",
+    "filename": "synopsis-03.pdf",
+    "status": "completed",
+    "stage": "report",
+    "verdict": "unacceptable",
+    "expected_verdict": "unacceptable",
+    "verdict_match": true,
+    "duration_seconds": 1279.6,
+    "attempts_count": 43,
+    "total_tokens": 118475,
+    "cost_usd": 0.0185,
+    "artifacts": {
+      "docx": {
+        "path": "C:\\Users\\Chinmay Panghri\\Desktop\\Synovate\\data\\evaluations\\4a61f6b40ddb4926ae1c52c55efcc84a\\report\\v1\\report.docx",
+        "size": 53702,
+        "sha256": "fdc5f3197a06d8e9368f8cca58036c4bc594a81e681f7463e58aef50d19f1df8"
+      },
+      "pdf": {
+        "path": "C:\\Users\\Chinmay Panghri\\Desktop\\Synovate\\data\\evaluations\\4a61f6b40ddb4926ae1c52c55efcc84a\\report\\v1\\report.pdf",
+        "size": 47753,
+        "sha256": "bf867fa62834c0634d8a5eac968ca0edd9bd6b3b191e241e2c0a1362deb179d4"
+      },
+      "json": {
+        "path": "C:\\Users\\Chinmay Panghri\\Desktop\\Synovate\\data\\evaluations\\4a61f6b40ddb4926ae1c52c55efcc84a\\report\\v1\\report.json",
+        "size": 108266,
+        "sha256": "33a08a3dc242bc6b02414b1db8778bc9355fc3d6f658cd22d8261ac31565555a"
+      }
+    },
+    "report_title": "IntervalGuard: An Event-Completion Layer for Online Anomaly Detection",
+    "stages": [
+      {
+        "name": "intake",
+        "started": 1795461054.3117685,
+        "completed": 1795461067.135941
+      },
+      {
+        "name": "plan",
+        "started": 1795461067.2003684,
+        "completed": 1795461070.617396
+      },
+      {
+        "name": "discover",
+        "started": 1795461070.6799726,
+        "completed": 1795461084.4629068
+      },
+      {
+        "name": "acquire",
+        "started": 1795461084.5313828,
+        "completed": 1795461108.4515207
+      },
+      {
+        "name": "compare",
+        "started": 1795461108.5173347,
+        "completed": 1795461161.3821154
+      },
+      {
+        "name": "counter",
+        "started": 1795461233.1336079,
+        "completed": 1795461233.2402525
+      },
+      {
+        "name": "assess",
+        "started": 1795461233.3051243,
+        "completed": 1795461255.748867
+      },
+      {
+        "name": "verify",
+        "started": 1795461255.8071504,
+        "completed": 1795461331.1318295
+      },
+      {
+        "name": "report",
+        "started": 1795461331.1987545,
+        "completed": 1795461332.2485714
+      }
+    ]
+  }
+]

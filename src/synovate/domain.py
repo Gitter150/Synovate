@@ -176,7 +176,7 @@ class Support(Record):
 
 class QualifiedInference(Record):
     assertion: Short
-    text: Annotated[str, Field(min_length=1, max_length=640)]
+    text: Annotated[str, Field(min_length=1, max_length=1600)]
     evidence: Ids
 
 
@@ -256,9 +256,9 @@ class PanelAssessment(Record):
 class ReferenceAnswerUse(Record):
     role: Literal["operational_output", "calibration_or_evaluation", "offline_baseline", "unclear"]
     reference_quote: FindingExplanation
-    reference_evidence: Short
+    reference_evidence: Annotated[Short, Field(description="Synopsis evidence ID supporting the reference answer description.")]
     use_quote: FindingExplanation
-    use_evidence: Short
+    use_evidence: Annotated[Short, Field(description="Synopsis evidence ID supporting how those answers are used.")]
 
 
 class ConfirmedDefect(ResolvedCriterion):
@@ -273,7 +273,7 @@ class ConfirmedDefect(ResolvedCriterion):
     repair_impact: Literal[
         "narrow_claim", "adjust_existing_design", "replace_central_mechanism", "replace_core_objective", "unresolved"
     ]
-    central_evidence: Short
+    central_evidence: Annotated[Short, Field(description="Synopsis evidence ID supporting the core commitment.")]
     reference_answer_use: ReferenceAnswerUse | None = None
 
     @model_validator(mode="after")

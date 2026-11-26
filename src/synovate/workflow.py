@@ -2,6 +2,7 @@ import json
 import logging
 import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import TypedDict
 
 import portalocker
@@ -341,6 +342,7 @@ class Evaluation:
                 if error.status == "cancelled":
                     raise
                 self.save(f"screening_limit:{index}", str(error))
+        papers_to_read = []
         for work in works:
             self.store.boundary(self.run)
             prior = prior_sources.get(work["id"], {})
@@ -356,12 +358,22 @@ class Evaluation:
                 if work.get("readme") and not self.row["demo"]:
                     terms = [attempt["terms"] for attempt in attempts if attempt["source"] == "github"]
                     work = self.research.inspect_repository(self.run, work, terms)
+            position = len(result)
             if work["id"] in closest and not work.get("reading"):
-                reading = read_paper(
-                    self.run, work, self.research, self.models, self.store, questions
-                )
-                work = {**work, "reading": reading}
+                papers_to_read.append((position, work))
             result.append({**work, "comparison_selected": work["id"] in closest or bool(work.get("readme"))})
+        if len(papers_to_read) == 1:
+            position, work = papers_to_read[0]
+            reading = read_paper(self.run, work, self.research, self.models, self.store, questions)
+            result[position] = {**work, "reading": reading, "comparison_selected": True}
+        elif len(papers_to_read) > 1:
+            def read_entry(entry):
+                _, item = entry
+                return read_paper(self.run, item, self.research, self.models, self.store, questions)
+            with ThreadPoolExecutor(max_workers=min(3, len(papers_to_read))) as pool:
+                readings = list(pool.map(read_entry, papers_to_read))
+            for (position, work), reading in zip(papers_to_read, readings, strict=True):
+                result[position] = {**work, "reading": reading, "comparison_selected": True}
         self.save(f"works:{index}", {"selected": result, "found": found})
 
     def compare(self, state):
@@ -384,9 +396,10 @@ class Evaluation:
                          and self.coverage([work]) == self.coverage([previous[work["id"]]])}
             comparisons.extend(row for row in self.get(f"analysis:{index - 1}")["comparisons"]
                                if row["work"] in unchanged)
-        for work in works:
-            if work["id"] in unchanged:
-                continue
+        targets = [work for work in works if work["id"] not in unchanged]
+
+        def compare_work(work):
+            work_comparisons, work_candidates, work_follow_up = [], [], []
             evidence = work_evidence([work])
             for batch, packet in enumerate(record_batches(evidence)):
                 task = (
@@ -415,21 +428,13 @@ class Evaluation:
                     "claim ID, document (paper or supplement), original page and question in reading_requests. "
                     "Otherwise return an empty list."
                 )
-                try:
-                    result = self.models.reason(
-                        self.run, f"model:compare:v5:{index}:{work['id']}:{batch}", Analysis, task,
-                        {"proposal": claims, "synopsis_text": synopsis,
-                         "unknowns": proposal["content"]["unknowns"], "works": [source_summary(work)],
-                         "evidence": packet, "source_coverage": self.coverage([work]),
-                         "prior_queries": [row["terms"] for row in self.all_attempts(index)]},
-                    )
-                except Blocked as error:
-                    if error.status == "cancelled" or index == 0:
-                        raise
-                    self.save("refinement_limit", str(error))
-                    self.save(f"effective_works:{index}", self.get(f"works:{index - 1}"))
-                    self.save(f"analysis:{index}", {**self.get(f"analysis:{index - 1}"), "follow_up": []})
-                    return
+                result = self.models.reason(
+                    self.run, f"model:compare:v5:{index}:{work['id']}:{batch}", Analysis, task,
+                    {"proposal": claims, "synopsis_text": synopsis,
+                     "unknowns": proposal["content"]["unknowns"], "works": [source_summary(work)],
+                     "evidence": packet, "source_coverage": self.coverage([work]),
+                     "prior_queries": [row["terms"] for row in self.all_attempts(index)]},
+                )
                 requests = [row for row in result.get("reading_requests", []) if row["claim"] in
                             {claim["id"] for claim in claims}]
                 if requests and work.get("reading", {}).get("url"):
@@ -458,9 +463,6 @@ class Evaluation:
                                     [detailed["unread_reason"]] if detailed.get("unread_reason") else [])}]}
                         reading = updated if document == "paper" else {**reading, "supplement": updated}
                     work = {**work, "reading": reading}
-                    for position, item in enumerate(current["selected"]):
-                        if item["id"] == work["id"]:
-                            current["selected"][position] = work
                     if added:
                         packet = work_evidence([work])
                         result = self.models.reason(
@@ -475,9 +477,32 @@ class Evaluation:
                             if row["claim"] in affected:
                                 row.update(relationship="unknown", reason="The requested decisive paper evidence could not be resolved.")
                 grounded = ground_analysis(result, claims, [work], packet)
-                comparisons.extend(grounded["comparisons"])
-                candidates.extend(grounded["candidates"])
-                follow_up.extend(grounded["follow_up"])
+                work_comparisons.extend(grounded["comparisons"])
+                work_candidates.extend(grounded["candidates"])
+                work_follow_up.extend(grounded["follow_up"])
+            return work, work_comparisons, work_candidates, work_follow_up
+
+        try:
+            if len(targets) <= 1:
+                outcomes = [compare_work(w) for w in targets]
+            else:
+                with ThreadPoolExecutor(max_workers=min(3, len(targets))) as pool:
+                    outcomes = list(pool.map(compare_work, targets))
+        except Blocked as error:
+            if error.status == "cancelled" or index == 0:
+                raise
+            self.save("refinement_limit", str(error))
+            self.save(f"effective_works:{index}", self.get(f"works:{index - 1}"))
+            self.save(f"analysis:{index}", {**self.get(f"analysis:{index - 1}"), "follow_up": []})
+            return
+        updated_works = {w["id"]: w for w, _, _, _ in outcomes}
+        for position, item in enumerate(current["selected"]):
+            if item["id"] in updated_works:
+                current["selected"][position] = updated_works[item["id"]]
+        for _, work_comparisons, work_candidates, work_follow_up in outcomes:
+            comparisons.extend(work_comparisons)
+            candidates.extend(work_candidates)
+            follow_up.extend(work_follow_up)
         # The matrix records missing comparisons rather than treating silence as agreement.
         material = [row for row in claims if row["kind"] == "contribution"] or [
             row for row in claims if row["kind"] == "method"]
@@ -653,7 +678,7 @@ class Evaluation:
 
     def synopsis_context(self, proposal):
         cached = self.get("synopsis_context")
-        if cached is not None:
+        if cached is not None and (cached or self.row["extension"] in ("txt", "md")):
             return cached
         if self.row["extension"] in ("txt", "md"):
             medium, _, lines = prepare(self.store, self.row)
@@ -778,7 +803,8 @@ class Evaluation:
             "Assess all five rubric criteria exactly once using the complete original synopsis, confirmed visuals "
             "and checked prior-work comparisons. Judge proposal readiness: planned measurements and ordinary "
             "implementation choices do not require completed results. A material defect needs a stated commitment, "
-            "traceable anchor and concrete effect on validity, feasibility or that commitment. An optional extra "
+            "one contiguous verbatim sentence or clause anchor from a single cited passage (never stitch separated "
+            "sentences together) or a confirmed visual ID, and concrete effect on validity, feasibility or that commitment. An optional extra "
             "experiment, deeper explanation or speculative weakness is compatible with sound. Missing detail is "
             "a defect only if needed to establish viability and missing from complete synopsis coverage. "
             "State contribution_basis: educational for attributed replication, engineering for a supported integration, "

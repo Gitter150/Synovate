@@ -158,6 +158,13 @@ def router_schema(schema, records):
                 fields["criterion"]["enum"] = list(records["issues"])
                 if synopsis:
                     fields["synopsis_evidence"]["items"]["enum"] = synopsis
+                    if name == "ConfirmedDefect":
+                        fields["central_evidence"]["enum"] = synopsis
+            if synopsis:
+                for field in ("reference_evidence", "use_evidence"):
+                    definitions["ReferenceAnswerUse"]["properties"][field]["enum"] = synopsis
+    if schema is VisualCheck and isinstance(records, list) and records:
+        body["properties"]["confirmed"]["items"]["enum"] = [str(row["id"]) for row in records]
     if schema is NoveltyDirections:
         fields = definitions["NoveltyDirection"]["properties"]
         fields["synopsis_evidence"]["enum"] = records["synopsis_ids"]

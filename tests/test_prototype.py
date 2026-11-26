@@ -550,3 +550,20 @@ def test_refinement_reuses_unchanged_documents_and_comparisons(tmp_path, monkeyp
     job.compare({"round": 1})
     assert len(reads) == len(comparisons) == (2 if changed_source else 1)
     assert job.get("analysis:1")["comparisons"]
+
+
+def test_router_schema_constrains_visual_and_repair_commitment_ids_and_inference_length():
+    from synovate.domain import MaterialChallenge, QualifiedInference, VisualCheck
+    from synovate.models import router_schema
+
+    challenge = router_schema(MaterialChallenge, {
+        "concerns": [{"id": "run:defect:1"}], "issues": ["contribution"],
+        "proposal": [{"id": "run:S1"}], "synopsis_text": [],
+    })
+    assert challenge["$defs"]["ConfirmedDefect"]["properties"]["central_evidence"]["enum"] == ["run:S1"]
+    assert challenge["$defs"]["ReferenceAnswerUse"]["properties"]["reference_evidence"]["enum"] == ["run:S1"]
+    visual = router_schema(VisualCheck, [{"id": "0"}, {"id": "1"}])
+    assert visual["properties"]["confirmed"]["items"]["enum"] == ["0", "1"]
+    assert QualifiedInference.model_validate({
+        "assertion": "run:originality", "text": "a" * 900, "evidence": ["run:S1"],
+    }).text == "a" * 900

@@ -1,0 +1,113 @@
+ 1. Exact Step-by-Step Workflow When You Upload a Synopsis
+
+  1. Interpret synopsis (intake, src/synovate/workflow.py:164-200)
+      • Reads up to 3 pages of your PDF/DOCX (or text/MD), extracts structured claims + diagrams via Gemini, links each claim to exact page/line locators,
+      and pulls out any cited papers or GitHub repo URLs.
+  2. Plan discovery (plan, src/synovate/workflow.py:202-235, src/synovate/planning.py:6)
+      • Redacts personal identifiers, asks DeepSeek for complementary search terms, and caps the plan at MAX_DISCOVERY_QUERIES = 7 queries across GitHub,
+      arXiv, Crossref, and OpenAlex/Semantic Scholar (if configured).
+  3. Discover related work (discover, src/synovate/workflow.py:243-282)
+      • Runs those queries sequentially ([self.research.search(...) for item in queries]), fetching PAGE_SIZE = 10 records per query, plus 1 OpenAlex
+      related lookup and up to 2 linked repos.
+      • That produces your 40–74 "Records found" (titles + abstracts/descriptions only).
+  4. Inspect source evidence (acquire, src/synovate/workflow.py:283-377) — Why only 1–2 papers get inspected
+      • Hardcoded cap of 4 papers + 2 repos: Before downloading a single PDF, acquire restricts evidence_packet(..., max_records=4) for papers and
+      max_records=2 for repos, then prompts the LLM to "Select up to four papers and up to two repositories" and hard-slices the result to [:4] papers
+      and [:2] repos (workflow.py:335-338).
+      • Everyone else is dropped before comparison: Only those <= 4 papers + <= 2 repos get comparison_selected = True. The remaining ~68 found works are
+      never inspected and never compared—not even by abstract.
+      • Then PDFs fail inside those 4 slots: acquire reads those <= 4 shortlisted papers in parallel (ThreadPoolExecutor(max_workers=min(3,
+      len(papers_to_read)))). If 2 of the 4 don't have a downloadable open PDF, only 2 end up inspected, and no backup papers from the other ~70 are
+      promoted to replace them!
+  5. Compare contributions (compare, src/synovate/workflow.py:379-521)
+      • Runs ThreadPoolExecutor(max_workers=min(3, len(targets))) across comparison_selected works only (those <= 4 papers + <= 2 repos).
+      • Compares each selected work against your synopsis claims (doing targeted page ±1 re-reads if reading_requests are flagged).
+      • If material gaps remain on Pass 1, after_comparison saves up to 3 follow_up queries (refinement:1) and loops back once (discover → acquire →
+      compare), still subject to the same 4-paper / 2-repo cap.
+  6. Challenge recommendations (counter) → Apply the rubric (assess) → Verify evidence (verify) → Prepare local reports (report)
+      • Proposes experiment/repair ideas, grades the 5 rubric criteria, verifies citations/questions, and exports Word/PDF/JSON.
+
+  ──────
+  2. Why It's Both Slow AND Under-Inspecting (and Hidden in Logs)
+
+  • Not unparallelized—just throttled & bottlenecked: acquire (read_paper) and compare (compare_work) do use ThreadPoolExecutor(max_workers=3), and
+  reader.py also uses max_workers=3 across page batches. It feels slow because page-by-page PDF reading runs multiple sequential model checks per page
+  batch (orientation → visual confirmation → detail check), while discover runs its search API calls sequentially.
+  • Bad shortlist economics: Spending all 4 paper slots up front means 1–2 broken/non-open PDF URLs cut your inspected set to 2 papers, while ~60–70
+  other abstracts sit completely uncompared.
+  • Hidden decision logs: The LLM's shortlist rationale (screening:0, explaining why those 4 papers were chosen over the other 70) and per-work
+  acquisition failures are stored in SQLite operations (src/synovate/workflow.py:339), but are never shown in the Progress page or Report UI.
+  ──────
+  Want me to fix this cleanly?
+
+  If you want me to go ahead, here is what I will implement:
+
+  1. Full Funnel Transparency (Logs + UI): Surface the exact shortlist rationale (screening:0/1), which of the 74 works were shortlisted vs skipped, and
+  per-paper PDF inspection results (pages read vs fallback/error reason) directly in the report & progress activity logs.
+  2. Smarter, Broader Parallel Inspection:
+      • Parallelize discover search queries concurrently instead of running them one by one.
+      • Backfill unreadable PDFs + expand shortlist: Shortlist more candidates (e.g., top 8–10 papers + 3–4 repos), prioritize/promote open-PDF papers so
+      unavailable PDFs don't waste slots, and also compare abstracts of the next ~10–12 top-ranked papers in parallel (max_workers=5–6) so a critical
+      prior paper isn't missed just because it wasn't in the top 4 PDFs.
+
+
+────────────────────────────────────────────────────────────
+
+  1. What’s Actually Going Wrong in Search Right Now
+
+  1. Semantic Scholar can get 0 queries:
+      • src/synovate/planning.py:6 caps total discovery at MAX_DISCOVERY_QUERIES = 7. Up to 2 slots go to exact citations (citations[:2]), and the LLM
+      only has to pick "GitHub and at least two available paper platforms" (src/synovate/workflow.py:214). If it picks OpenAlex + arXiv + GitHub,
+      Semantic Scholar (scholar) is never even queried.
+      • Even when related (Semantic Scholar Recommendations) runs (src/synovate/workflow.py:259), it only expands seeds[0] (1 paper) with limit: 5
+      (src/synovate/research.py:319).
+  2. arXiv query syntax is overly brittle (src/synovate/research.py:335):
+      • It builds " AND ".join(f'all:"{word}"' for word in clean.split()[:5]) — 5 exact quoted words ANDed together. A slight phrasing difference (e.g.,
+      "calibrated" vs "calibration") makes arXiv return 0 hits.
+  3. OpenAlex under-fetches & misses PDF URLs:
+      • PAGE_SIZE = 10 (src/synovate/research.py:23) only grabs 10 results per query even though OpenAlex supports 25–50 per page in the exact same call.
+      • normalize("openalex") (src/synovate/research.py:170-183) only checks best_oa_location.pdf_url and content_urls.pdf, ignoring primary_location.
+      pdf_url and open_access.oa_url.
+      • planning.py groups openalex (keyword) and semantic (OpenAlex semantic vector search) under one FAMILY, so fallback logic can skip semantic search.
+  4. Sequential search execution:
+      • discover runs every query in a sequential list comprehension (src/synovate/workflow.py:255) instead of running platforms concurrently.
+
+  ──────
+  2. Critically Evaluating Your Idea: Separate Stages per Platform?
+
+  • Pure sequential stages (Discover OpenAlex → Discover Semantic Scholar → Discover arXiv → Discover GitHub) would make debugging easy, but would make
+  discover noticeably slower because platforms wait on each other.
+  • Better approach: Parallel Platform Lanes inside Discover (or LangGraph fan-out/fan-in aggregated under Discover) with explicit per-platform
+  cards/logs:
+      • Every platform gets a guaranteed parallel lane (OpenAlex Keyword, OpenAlex Semantic, Semantic Scholar, arXiv, GitHub, plus Crossref for DOI
+      resolution).
+      • In the UI & logs, you see an explicit Platform Search Breakdown: exact queries sent per platform, latency, raw hit count, unique new papers
+      contributed, and any API/rate-limit error—without turning the 9-step timeline into 15 sequential rows.
+
+  ──────
+  3. Additional Ideas to Brainstorm Before Coding
+
+  1. Platform-Native Query Tailoring:
+      • OpenAlex Semantic (search.semantic): send rich natural-language descriptions of the core mechanism (catches prior art that uses different
+      terminology).
+      • Semantic Scholar & OpenAlex Keyword: send crisp 3–5 keyword concepts, with PAGE_SIZE raised from 10 → 20–25.
+      • arXiv: relax from 5 exact quoted AND words to 2–3 core terms or (ti:... OR abs:...) so preprints don't zero out.
+  2. Multi-Seed Citation & Recommendation Snowballing:
+      • Instead of calling Semantic Scholar recommendations on just seeds[0] (limit 5), resolve top 3–5 candidate papers (using ARXIV: / DOI: IDs even if
+      they came from OpenAlex/arXiv!) + pull OpenAlex referenced_works / cited_by. That catches foundational baselines and direct follow-ups keyword
+      search misses.
+  3. Two-Tier Inspection & Comparison Funnel (Fixes the "only 2 inspected" problem):
+      • Tier 1 — Broad Parallel Abstract/README Screening (Top 20–25 unique works): Run fast parallel abstract/metadata comparisons (max_workers=5–6) so
+      a strong overlapping paper is never silently ignored just because it wasn't in the top 4.
+      • Tier 2 — Deep Page-by-Page Reading with Open-PDF Backfill (Top 6–8 readable papers + 3–4 repos): If a shortlisted paper has no accessible PDF,
+      log "Abstract-only (no open PDF)" and automatically promote the next highest-ranked open-PDF paper into the deep-reading slots rather than letting
+      2 missing PDFs drop you down to 2 inspected papers.
+  4. Speed Up Deep Reading (src/synovate/reader.py) Without Losing Accuracy:
+      • Currently acquire caps read_paper at max_workers=3, and each paper runs multi-step LLM verification per batch of pages. Raising paper-reading
+      concurrency slightly (respecting OpenRouter/Gemini rate limits) and skipping redundant visual re-verification on clean digital-text pages
+      (reserving vision confirmation for figures/tables/scanned pages) cuts per-paper time substantially.
+  5. Full "Discovery → Shortlist → Reading" Funnel Ledger in UI:
+      • Expose a clean Search & Shortlist Funnel tab/section showing:
+          • Platform matrix (what each API found + exact queries + failures),
+          • Shortlist rationale (surfacing the already-saved screening:0/1 explanations for why papers were picked or skipped),
+          • Per-paper reading status (pages read vs exact PDF error / abstract-only fallback).

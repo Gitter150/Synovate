@@ -416,3 +416,30 @@ def test_upload_validation_and_cross_site(settings):
     assert response.status_code == 413
     assert client.get("/").status_code == 200
     assert client.get("/assets/views.js").status_code == 200
+
+
+def test_status_reports_stage_revisit_and_queued_repass(settings):
+    store = Store(settings)
+    client = TestClient(create_app(settings), base_url="http://127.0.0.1")
+    run = store.submit(uuid4().hex, "plan.txt", b"plan", "txt", "")
+    assert store.claim() == run
+    for name in ("intake", "plan", "discover", "acquire", "compare"):
+        store.stage(run, name)
+        store.stage(run, name, complete=True)
+    store.save(run, "refinement:1", [{"source": "openalex", "terms": "follow-up query"}])
+    store.stage(run, "discover")
+
+    data = client.get(f"/api/evaluations/{run}").json()
+    stages = {item["id"]: item for item in data["stages"]}
+    assert data["current_pass"] == 2
+    assert data["refinement"]["pass"] == 2
+    assert data["refinement"]["query_count"] == 1
+    assert stages["discover"]["revisiting"] is True
+    assert stages["discover"]["pass"] == 2
+    assert stages["discover"]["queued_repass"] is False
+    assert stages["acquire"]["queued_repass"] is True
+    assert stages["acquire"]["completed_pass"] == 1
+    assert stages["compare"]["queued_repass"] is True
+    assert len(data["stage_history"]) == 6
+    assert data["stage_history"][-1]["id"] == "discover"
+    assert data["stage_history"][-1]["pass"] == 2

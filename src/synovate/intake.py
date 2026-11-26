@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import zipfile
 from pathlib import Path
 
@@ -14,6 +15,8 @@ from pypdf import PdfReader
 
 from .config import MAX_PAGES, MAX_TEXT, MAX_UPLOAD, Blocked
 from .storage import digest
+
+PDFIUM_LOCK = threading.RLock()
 
 MIMES = {
     "pdf": {"application/pdf"},
@@ -217,20 +220,21 @@ def prepare(store, row):
 def pdf_text_index(raw):
     result = {}
     try:
-        document = pdfium.PdfDocument(raw)
-        try:
-            for index in range(len(document)):
-                page = document[index]
-                try:
-                    text = page.get_textpage()
+        with PDFIUM_LOCK:
+            document = pdfium.PdfDocument(raw)
+            try:
+                for index in range(len(document)):
+                    page = document[index]
                     try:
-                        result[index + 1] = text.get_text_range()
+                        text = page.get_textpage()
+                        try:
+                            result[index + 1] = text.get_text_range()
+                        finally:
+                            text.close()
                     finally:
-                        text.close()
-                finally:
-                    page.close()
-        finally:
-            document.close()
+                        page.close()
+            finally:
+                document.close()
     except (ValueError, RuntimeError, pdfium.PdfiumError):
         # Indexing is supplemental. Native PDF remains the primary model input.
         pass

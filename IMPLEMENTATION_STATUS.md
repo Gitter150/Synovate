@@ -13,7 +13,15 @@ This entry supersedes older runtime policies below. The current contract is [doc
 - Added compatible completed-result reuse with an explicit fresh option. Policy identity ignores comments/formatting while tracking executable prompts/schema/rubric changes. Frozen reassessment preserves evidence and checked comparisons but reruns judgment. Report exports rebuild locally using the historical rubric.
 - Reworked validation into isolated storage with read-only integrity checks. Public research replays import search/source records only, never previous judgments or answer keys. Main application evaluations and credentials were preserved.
 
-**Implemented on 25 November 2026, with bounded live validation.** The full regression suite passed 170 tests; static checks passed. A current-code saved-research trial and its frozen repeat both completed Acceptable, retaining 15 semantically verified prior-art relationships, and both reports passed integrity checks. Final cases 02/03 and broader repeated fresh-discovery trials were deferred after the user requested a quick finish to conserve their weekly limit. See [CLEANUP_VALIDATION.md](docs/CLEANUP_VALIDATION.md) for exact evidence and practical limits. Historical test counts and live claims below describe earlier implementations.
+**Implemented and validated on 25 November 2026.** All four handoff validation items in [ANTIGRAVITY_HANDOFF.md](docs/ANTIGRAVITY_HANDOFF.md) were completed on isolated validation storage with expected labels excluded from model inputs:
+- **Offline checks (`173` tests + static checks):** Passed `pytest` (`173` passed), `ruff`, JS syntax (`app.js`, `views.js`), public fixture verification, fault-injection provider failure/queue-release check, and historical rubric rebuild/incomplete export checks.
+- **Schema/grounding & reader concurrency fixes:** Added dynamic ID `enum` constraints for `MaterialChallenge` (`central_evidence`, `ReferenceAnswerUse`) and `VisualCheck` (`confirmed`) in [models.py](src/synovate/models.py), descriptions/bounds (`QualifiedInference.text` to `1600`) in [domain.py](src/synovate/domain.py), PDF typography/de-hyphenation normalization and clean digital-text crop gating in [reader.py](src/synovate/reader.py), shared `PDFIUM_LOCK` (`intake.py`/`reader.py`), and bounded `ThreadPoolExecutor(max_workers=3)` concurrency for paper orientation/comparison (`reader.py`/`workflow.py`).
+- **Live development cases 01/02/03:** Fresh runs completed and matched expected labels with verified report/DOCX/PDF integrity:
+  - Case 02 (`1520886039a348c68af57fdb97963b1f`): `Needs revision` (`17` verified `partial_overlap`, `$0.124028`)
+  - Case 03 (`aa52c4329e904f5ab8bf74baa3b08e0e`): `Major redesign required` (`3` grounded `substantial_defect` findings, `58` confirmed visuals, `7` verified `partial_overlap`, `$0.118055`)
+  - Case 01 fresh repeats (`8fac0bbde2f141ee8eb552a94aa34557` & `929e48cf049c40a2a2e917e4442ecdbe`): both completed `Acceptable` (`$0.158741` / `$0.098958`, `10/20` shared retrieved works, identical `5x sound` / `educational` judgments).
+
+See [CLEANUP_VALIDATION.md](docs/CLEANUP_VALIDATION.md) for full run IDs, stage timings, coverage metrics, and practical limits. Historical test counts and live claims below describe earlier implementations.
 
 ## Multimodal PDF intake resilience and OpenRouter Gemini fallback
 
