@@ -512,6 +512,7 @@ code, pre { font-family: var(--mono); font-size: .88em; }
   min-width: 0;
   background: var(--surface);
   border: 1px solid var(--rule);
+  border-left: 3px solid var(--accent);
   border-radius: var(--round);
   box-shadow: var(--panel-shadow);
   padding: clamp(18px, 2.5vw, 28px);
@@ -521,6 +522,7 @@ code, pre { font-family: var(--mono); font-size: .88em; }
   min-width: 0;
   background: var(--surface);
   border: 1px solid var(--rule);
+  border-left: 3px solid var(--accent);
   border-radius: var(--round);
   box-shadow: var(--panel-shadow);
   padding: clamp(16px, 2.4vw, 26px);
@@ -882,7 +884,7 @@ textarea:focus {
   flex-wrap: wrap;
   gap: 4px 6px;
   padding: 8px;
-  border: 1px solid var(--rule);
+  border: 1px solid var(--accent-border);
   background: var(--ground);
   border-radius: 10px;
 }
@@ -934,7 +936,7 @@ textarea:focus {
   padding: clamp(12px, 2vw, 20px);
   border-radius: 10px;
   background: var(--ground);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--accent-border);
 }
 .result-metrics {
   display: grid;
