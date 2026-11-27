@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#0e1117">
+  <meta name="theme-color" content="#070913">
   <title>Synovate · Synopsis evaluation</title>
   <link rel="icon" type="image/png" href="/assets/synovate-logo.png">
   <link rel="stylesheet" href="/assets/style.css">
@@ -12,12 +12,10 @@
 <body id="page-body" data-page="landing">
   <a class="skip" href="#main">Skip to main content</a>
   <div id="live-status" class="sr-only" aria-live="polite" aria-atomic="true"></div>
-  <p id="transition-skip-hint" class="transition-skip-hint" hidden>Click anywhere or press Esc to skip</p>
+  <canvas id="neon-glyphs-canvas" aria-hidden="true"></canvas>
 
   <!-- ░░ LANDING PAGE ░░ -->
   <div id="landing-page" class="landing-page">
-    <canvas id="paper-canvas"></canvas>
-
     <nav class="landing-pill-bar" aria-label="Primary">
       <a class="brand-pill" href="/">
         <img src="/assets/synovate-logo.png" alt="" width="26" height="26">
@@ -79,9 +77,6 @@
           </li>
         </ul>
       </div>
-
-      <!-- Right stage: smooth solid paper sheet -->
-      <div id="paper-stage" class="hero-paper-stage" aria-hidden="true"></div>
     </div>
 
     <footer class="landing-footer">

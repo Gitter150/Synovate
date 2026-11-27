@@ -41,15 +41,13 @@ once per synopsis cycle — deliberate, task-focused, not casual browsing.
 
 - Python/FastAPI backend served at `http://127.0.0.1:8765`.
 - Plain ES module frontend — no framework, no bundler.
-- Two-page SPA: Landing (`/`) + Extractor (`/extract`). Sand-particle canvas transition is
-  a core design identity element (retained).
+- Two-page SPA: Landing (`/`) + Extractor (`/extract`) over a 3D perspective `NeonGlyphs` canvas background.
 - File formats: PDF, DOCX, TXT, Markdown — up to 8 MB.
 - 170 pytest suite must remain green. No changes to Python files.
 
 ## Brand commitments
 
-- The cinematic sand-particle disintegration transition from landing to extractor is a
-  durable brand identity element. It is preserved in all redesigns.
+- The interactive `NeonGlyphs` 3D symbolic field and warp transition from landing to extractor provide the visual identity while keeping all evaluation panels solid and legible.
 - The name "Synovate" is set in a display typeface on the landing hero — not a system font.
 - Local-first and evidence-traceable are the two values that may never be obscured or
   de-emphasised in copy.
