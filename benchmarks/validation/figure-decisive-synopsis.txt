@@ -1,0 +1,10 @@
+# Zero-Copy Telemetry Buffer Validator
+
+## Problem & Scope
+Edge microcontroller loggers risk torn flash writes during sudden power brownouts when raw ring-buffer
+pages are flushed directly to persistent storage.
+
+## Core Contribution
+We implement a bounded two-stage write pipeline for low-power edge nodes: every buffered telemetry
+segment must first pass a Shadow Checksum Gate before Immutable Commit executes to persistent storage.
+In addition, we plan a small host-side CLI viewer that exports summary CSV logs for lab exercises.

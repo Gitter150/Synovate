@@ -1,0 +1,11 @@
+{
+  "synopsis_file": "benchmarks/validation/figure-decisive-synopsis.txt",
+  "paper_file": "benchmarks/validation/figure-decisive-paper.pdf",
+  "control_paper_file": "benchmarks/validation/figure-decisive-control.pdf",
+  "paper_sha256": "e30c321ebc0153da3222b61f5b8463799241dd979bb7411e125f5b49769a87a4",
+  "control_sha256": "731dcdd72a0e25ce47add794a4f448948257fb8f2b691667e18774b1842045e5",
+  "expected_relationship": "partial_overlap",
+  "expected_figure_page": 2,
+  "expected_mechanism": "Shadow Checksum Gate precedes Immutable Commit inside the write pipeline",
+  "control_expected_relationship": "unknown"
+}

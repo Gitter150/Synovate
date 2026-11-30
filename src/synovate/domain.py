@@ -72,7 +72,7 @@ class DiscoveryQuery(Query):
 
 
 class Plan(Record):
-    queries: Annotated[list[DiscoveryQuery], Field(min_length=1, max_length=8)]
+    queries: Annotated[list[DiscoveryQuery], Field(min_length=1, max_length=12)]
 
 
 class Comparison(Record):
@@ -128,7 +128,7 @@ class Analysis(Record):
     gaps: Notes
     candidates: Annotated[list[Candidate], Field(max_length=3)]
     follow_up: Annotated[list[Query], Field(max_length=3)]
-    reading_requests: list[ReadingRequest] = Field(default_factory=list, max_length=2)
+    reading_requests: list[ReadingRequest] = Field(default_factory=list, max_length=4)
 
 
 class CandidateProposals(Record):
@@ -316,7 +316,7 @@ class WorkSelection(Record):
 
 
 class ReadingShortlist(Record):
-    selected: list[WorkSelection] = Field(max_length=6)
+    selected: list[WorkSelection] = Field(max_length=18)
 
 
 class CounterevidenceFinding(ResolvedCriterion):

@@ -70,6 +70,39 @@ STAGES = dict(
     report="Prepare local reports",
 )
 FROZEN_STAGES = {"intake", "plan", "discover", "acquire", "compare", "counter"}
+COMPARE_TASK = (
+    "Compare every material synopsis contribution with this work, separating problem, mechanism, "
+    "inputs, outputs, assumptions, deployment and evaluation. Return a row for each relevant "
+    "contribution that this work actually addresses, including unknown when its material relation "
+    "is unresolved. Omit unrelated constraints rather than filling an all-to-all matrix. "
+    "Compare the documented feature, not whether the paper describes this particular proposal. "
+    "A shared metric or mechanism is partial_overlap even when other settings differ; quote the "
+    "matching portion on each side. For example, two documents explicitly using calibration-only "
+    "thresholds share that feature even if their datasets and calibration fractions differ. "
+    "A documented contrast likewise compares two affirmative descriptions, without requiring "
+    "either document to mention the other. Reserve overlap for the whole claimed contribution. "
+    "Use affirmative source evidence with surrounding qualifications. No absence or novelty claim "
+    "from unread pages. Include exact claim/work/source IDs. Confirmed visual relations and verified "
+    "transcriptions are eligible evidence. Ignore unconfirmed observations. "
+    "For a resolved relationship supply shared_feature or documented_contrast with exact quotations "
+    "and evidence IDs from both documents. For a confirmed visual relation cite its ID and leave "
+    "that side's quotation empty. Without two-sided evidence use unknown. "
+    "Both proof fields must appear; at least one must contain the quoted pair for a resolved "
+    "relationship. Set the unused field to null. Do not omit proof for an obvious shared feature. "
+    "The synopsis quotation must occur in that comparison claim's own passage, not just elsewhere "
+    "in the synopsis. Use a separate row with the correct claim ID for a different commitment. "
+    "REQUIRED PROOF RULE: Never leave both shared_feature and documented_contrast null unless relationship is 'unknown'. "
+    "Use shared_feature (non-null object) for overlap/partial_overlap, and documented_contrast (non-null object) for "
+    "supported_difference. Each side of shared_feature or documented_contrast must supply an exact verbatim quotation OR "
+    "a confirmed visual observation ID (leaving that side's quotation empty). If neither quoted text nor a confirmed "
+    "visual ID is available on both sides, set relationship='unknown'. "
+    "Return no candidate changes yet. Request follow-up searches only for material unresolved issues. "
+    "Do not emit reading_requests if existing text already establishes an overlap or contrast. "
+    "Only use reading_requests when a material contribution remains unknown solely because a critical "
+    "figure, chart, architecture diagram, or table on a specific paper or supplement page lacks prose details; "
+    "in that case give its exact claim ID, document (paper or supplement), 1-based original page and question. "
+    "Otherwise return an empty list."
+)
 
 
 class State(TypedDict):
@@ -81,12 +114,283 @@ def source_summary(work):
     return {key: work[key] for key in ("id", "title", "kind", "year", "url")}
 
 
+def scoped_verification_inputs(inputs, unit, comparisons=None):
+    unit_ids = {row["id"] for row in unit}
+    unit_works = {row["work"] for row in unit if row.get("work")}
+    cited_refs = {ref for row in unit for ref in row.get("evidence", [])}
+    for row in unit:
+        unit_works.update(wid for wid in row.get("related_works", []) if wid)
+        cited_refs.update(row.get("primary_evidence", []))
+    scoped_comps = None
+    if comparisons is not None:
+        scoped_comps = [row for row in comparisons if row.get("assertion") in unit_ids]
+        for row in scoped_comps:
+            if row.get("work"):
+                unit_works.add(row["work"])
+            cited_refs.update(row.get("evidence", []))
+            for field in ("shared_feature", "documented_contrast"):
+                if proof := row.get(field):
+                    for key in ("source_evidence", "synopsis_evidence"):
+                        if ref := proof.get(key):
+                            cited_refs.add(ref)
+    included_evidence = [row for row in inputs["evidence"] if row["id"] in cited_refs]
+    unit_works.update(row["work"] for row in included_evidence if row.get("work"))
+    scoped = {
+        "proposal": inputs["proposal"],
+        "synopsis_text": inputs["synopsis_text"],
+        "visual_review": inputs["visual_review"],
+        "unconfirmed_proposal_ids": inputs["unconfirmed_proposal_ids"],
+        "evidence": included_evidence,
+        "source_coverage": {k: v for k, v in inputs["source_coverage"].items() if k in unit_works},
+        "complete_synopsis_coverage": inputs["complete_synopsis_coverage"],
+        "assertions": unit,
+    }
+    if scoped_comps is not None:
+        scoped["comparisons"] = scoped_comps
+    return scoped
+
+
+def resolve_screening_meta(meta_rounds, input_rounds=(), limit_rounds=()):
+    meta_rounds = dict(meta_rounds or {})
+    input_rounds = dict(input_rounds or {})
+    limit_rounds = dict(limit_rounds or {})
+    if meta_rounds:
+        latest = max(meta_rounds)
+        latest_meta = meta_rounds[latest]
+        presented = sorted({wid for meta in meta_rounds.values() for wid in meta.get("presented_papers", [])})
+        return {
+            "basis": latest_meta.get("basis", "unavailable"),
+            "presented_papers": presented,
+            "primary_papers": list(latest_meta.get("primary_papers", [])),
+            "reserve_papers": list(latest_meta.get("reserve_papers", [])),
+            "selected_repos": list(latest_meta.get("selected_repos", [])),
+        }
+    if input_rounds:
+        latest = max(input_rounds)
+        presented = sorted({
+            w["id"]
+            for inp in input_rounds.values()
+            for w in (inp.get("records") or {}).get("works", [])
+            if w.get("kind") == "paper" and w.get("id")
+        })
+        return {
+            "basis": "deterministic_fallback" if latest in limit_rounds else "model",
+            "presented_papers": presented,
+            "primary_papers": None,
+            "reserve_papers": None,
+            "selected_repos": None,
+        }
+    if limit_rounds:
+        return {
+            "basis": "deterministic_fallback",
+            "presented_papers": None,
+            "primary_papers": None,
+            "reserve_papers": None,
+            "selected_repos": None,
+        }
+    return None
+
+
+def compute_refinement_summary(
+    ref_meta,
+    current_comparisons,
+    *,
+    current_verified=False,
+    current_findings=None,
+    earlier_comparisons=(),
+    earlier_verified=False,
+    earlier_findings=None,
+):
+    from collections import Counter
+
+    def pair_states(comparisons, findings=None):
+        finding_ok = None
+        if findings is not None:
+            counts = Counter(row["assertion"] for row in findings if row.get("assertion"))
+            finding_ok = {
+                row["assertion"]: row.get("status") == "supported"
+                for row in findings
+                if row.get("assertion") and counts[row["assertion"]] == 1
+            }
+        pairs = {}
+        for row in comparisons or ():
+            claim, work = row.get("claim"), row.get("work")
+            if not claim or not work:
+                continue
+            supported = row.get("relationship", "unknown") != "unknown"
+            aid = row.get("assertion")
+            if supported and finding_ok is not None and aid and not finding_ok.get(aid, False):
+                supported = False
+            key = (claim, work)
+            if supported or key not in pairs:
+                pairs[key] = "supported" if supported else "unknown"
+        return pairs
+
+    earlier_map = pair_states(earlier_comparisons, earlier_findings if earlier_verified else None)
+    current_map = pair_states(current_comparisons, current_findings if current_verified else None)
+    carried_forward = 0
+    unknown_to_supported = 0
+    newly_supported = 0
+    for key, state in current_map.items():
+        if state != "supported":
+            continue
+        prev = earlier_map.get(key)
+        if prev == "supported":
+            carried_forward += 1
+        elif prev == "unknown":
+            unknown_to_supported += 1
+        else:
+            newly_supported += 1
+    summary = {
+        "triggered_by_claims": list((ref_meta or {}).get("unresolved_claims", [])),
+        "resolved_comparisons": (newly_supported + unknown_to_supported) if current_verified else 0,
+        "new_pairs": newly_supported if current_verified else 0,
+        "unknown_to_supported": unknown_to_supported if current_verified else 0,
+        "carried_forward": carried_forward if current_verified else 0,
+        "verification_status": "verified" if current_verified else "pending",
+        "baseline_verified": bool(earlier_verified),
+    }
+    if not earlier_verified:
+        summary["qualification"] = (
+            "Earlier round lacked semantic verification; refinement gains compare checked results "
+            "against unverified earlier-round records with carry-forwards excluded."
+        )
+    return summary
+
+
+def compute_funnel(
+    attempts,
+    selected_works,
+    counter_works=(),
+    comparisons=(),
+    screening=(),
+    *,
+    screening_meta=None,
+    comparisons_verified=None,
+    comparison_findings=None,
+    refinement=None,
+):
+    from collections import Counter
+
+    unique_found = {
+        w["keys"][0] for attempt in attempts for w in attempt.get("works", []) if w.get("keys")
+    }
+    by_id = {}
+    for w in [*selected_works, *counter_works]:
+        if w.get("id"):
+            by_id[w["id"]] = w
+    all_works = list(by_id.values())
+    counter_ids = {w["id"] for w in counter_works if w.get("id")}
+    selected_ids = {w["id"] for w in selected_works if w.get("id")}
+    papers_oriented = 0
+    papers_complete = 0
+    papers_partial = 0
+    repos_inspected = 0
+    pages_oriented = 0
+    for w in all_works:
+        pages = w.get("reading", {}).get("pages", [])
+        ori = sum(1 for p in pages if p.get("status") == "oriented")
+        pages_oriented += ori
+        if w.get("kind") == "repo" and (w.get("readme") or w.get("files")):
+            repos_inspected += 1
+        elif ori > 0 or w.get("reading", {}).get("observations"):
+            papers_oriented += 1
+            if pages and ori == len(pages) and not w.get("reading", {}).get("unread_reason"):
+                papers_complete += 1
+            else:
+                papers_partial += 1
+    paper_ids_all = {w["id"] for w in all_works if w.get("kind") == "paper"}
+    compared_works = {c["work"] for c in comparisons if c.get("work")}
+    finding_ok = None
+    if comparison_findings is not None:
+        counts = Counter(row["assertion"] for row in comparison_findings if row.get("assertion"))
+        finding_ok = {
+            row["assertion"]: row.get("status") == "supported"
+            for row in comparison_findings
+            if row.get("assertion") and counts[row["assertion"]] == 1
+        }
+    raw_non_unknown_works = {
+        c["work"] for c in comparisons if c.get("work") and c.get("relationship", "unknown") != "unknown"
+    }
+    verified_compared_works = {
+        c["work"]
+        for c in comparisons
+        if c.get("work")
+        and c.get("relationship", "unknown") != "unknown"
+        and (finding_ok is None or not c.get("assertion") or finding_ok.get(c["assertion"], False))
+    }
+    if comparisons_verified is True or (comparisons_verified is None and comparison_findings is not None):
+        comparisons_status = "verified"
+        papers_compared = len(verified_compared_works & paper_ids_all)
+        papers_pending = 0
+    elif comparisons_verified is False:
+        comparisons_status = "pending" if comparisons else "none"
+        papers_compared = None if comparisons else 0
+        papers_pending = len(raw_non_unknown_works & paper_ids_all) if comparisons else 0
+    else:
+        comparisons_status = "verified" if comparisons else "none"
+        papers_compared = len(verified_compared_works & paper_ids_all)
+        papers_pending = 0
+
+    platforms = {}
+    for attempt in attempts:
+        src = attempt.get("source")
+        if not src:
+            continue
+        entry = platforms.setdefault(src, {"queries": 0, "hits": 0, "failed": 0})
+        entry["queries"] += 1
+        entry["hits"] += len(attempt.get("works", []))
+        if attempt.get("status") != "success":
+            entry["failed"] += 1
+    eligible_map = {w["id"]: w.get("kind") for w in selected_works if w.get("id")}
+    presented = screening_meta.get("presented_papers") if screening_meta else None
+    primary_list = screening_meta.get("primary_papers") if screening_meta else None
+    reserve_list = screening_meta.get("reserve_papers") if screening_meta else None
+    funnel = {
+        "found": len(unique_found),
+        "retained": len(selected_works),
+        "shortlisted": sum(bool(w.get("comparison_selected")) for w in selected_works),
+        "papers_screened": len(set(presented)) if presented is not None else None,
+        "screening_basis": screening_meta.get("basis", "unavailable") if screening_meta else "unavailable",
+        "primary_papers": len(set(primary_list)) if primary_list is not None else None,
+        "reserve_papers": len(set(reserve_list)) if reserve_list is not None else None,
+        "repos_screened": sum(
+            1 for w in selected_works
+            if w.get("comparison_selected") and w.get("kind") == "repo"
+            and (w["id"] in {r.get("work") for r in screening} if screening else True)
+        ),
+        "deeply_read": papers_oriented + repos_inspected,
+        "papers_oriented": papers_oriented,
+        "papers_complete": papers_complete,
+        "papers_partial": papers_partial,
+        "repos_inspected": repos_inspected,
+        "papers_compared": papers_compared,
+        "comparisons_status": comparisons_status,
+        "papers_pending": papers_pending,
+        "works_compared": len(compared_works & set(by_id)),
+        "counter_additions": len(counter_ids - selected_ids),
+        "abstract_fallback": sum(
+            1 for w in selected_works
+            if w.get("comparison_selected") and w.get("kind") == "paper"
+            and not any(p.get("status") == "oriented" for p in w.get("reading", {}).get("pages", []))
+        ),
+        "backfilled": sum(1 for w in selected_works if w.get("backfilled")),
+        "pages_oriented": pages_oriented,
+        "platforms": platforms,
+        "screening_count": len([r for r in screening if r.get("work") in eligible_map]),
+    }
+    if refinement is not None:
+        funnel["refinement_summary"] = refinement
+    return funnel
+
+
 def report_work(work):
     data = {
         **source_summary(work),
         "provenance": work["provenance"],
         "keys": work["keys"],
         "version": work["version"],
+        **({"backfilled": True} if work.get("backfilled") else {}),
     }
     if work.get("readme"):
         data["coverage"] = f"README excerpt · {work['readme_lines']} of {work['total_lines']} lines"
@@ -211,10 +515,11 @@ class Evaluation:
             available.add("scholar")
         task = (
             "Plan complementary searches for the problem, mechanism, contribution and adjacent terminology. "
-            "Choose GitHub and at least two available paper platforms. OpenAlex keyword and semantic are one platform. "
+            "Choose GitHub and every available paper platform (including Semantic Scholar, OpenAlex, arXiv, "
+            "and Crossref when available). OpenAlex keyword and semantic are one platform. "
             "Give an evidence ID for the claim that motivated each query, or overview for the overall topic. "
             "Use short public technical terms only. Omit names, identifiers, URLs and copied synopsis prose. "
-            "Use at most eight queries and keep each under 250 characters. "
+            "Use at most ten queries and keep each under 250 characters. "
             "Use tentative visual and model observations as leads only, including technical labels from diagrams."
         )
         queries = []
@@ -252,19 +557,29 @@ class Evaluation:
         if not attempts or retrying:
             if not queries:
                 raise Blocked("Discovery did not receive a saved search plan.")
-            records = [self.research.search(self.run, item["source"], item["terms"]) for item in queries]
+            if len(queries) > 1:
+                with ThreadPoolExecutor(max_workers=min(6, len(queries))) as pool:
+                    records = list(pool.map(lambda item: self.research.search(self.run, item["source"], item["terms"]), queries))
+            else:
+                records = [self.research.search(self.run, item["source"], item["terms"]) for item in queries]
             if index == 0 and not self.row["demo"]:
-                seeds = [work["scholar"] for attempt in records for work in attempt["works"] if work["scholar"]]
-                if seeds:
-                    records.append(self.research.search(self.run, "related", seeds[0]))
+                seeds = list(dict.fromkeys(
+                    work["scholar"] for attempt in records for work in attempt["works"] if work["scholar"]
+                ))[:3]
                 linked_repos = list(self.get("proposal").get("repository_seeds", []))
                 for attempt in records:
                     for work in attempt["works"]:
                         if work["kind"] == "paper":
                             linked_repos.extend(REPO_LINK.findall(work["text"]))
-                for repo in list(dict.fromkeys(linked_repos))[:2]:
+                follow_tasks = [("related", seed) for seed in seeds]
+                for repo in list(dict.fromkeys(linked_repos))[:3]:
                     if not any(item["source"] == "github-id" and item["terms"] == repo for item in queries):
-                        records.append(self.research.search(self.run, "github-id", repo))
+                        follow_tasks.append(("github-id", repo))
+                if len(follow_tasks) > 1:
+                    with ThreadPoolExecutor(max_workers=min(5, len(follow_tasks))) as pool:
+                        records.extend(pool.map(lambda task: self.research.search(self.run, task[0], task[1]), follow_tasks))
+                elif follow_tasks:
+                    records.append(self.research.search(self.run, follow_tasks[0][0], follow_tasks[0][1]))
             if not any(record["works"] for record in records + self.all_attempts(index)):
                 retries = [record["retry_at"] for record in records if record.get("retry_at")]
                 if retries:
@@ -303,23 +618,31 @@ class Evaluation:
         }
         papers, _ = evidence_packet(
             [dict(id=w["id"], text=w["title"], passage=w["text"]) for w in works if w["kind"] == "paper"],
-            questions, 80_000, max_records=4,
+            questions, 160_000, max_records=10,
             priority={work["id"] for work in works if cited_keys.intersection(work["keys"])},
         )
-        closest = {item["id"] for item in papers}
+        ordered_papers = [item["id"] for item in papers]
+        closest = set(ordered_papers)
         repositories, _ = evidence_packet(
             [dict(id=w["id"], text=w["title"], passage=w["text"]) for w in works if w["kind"] == "repo"],
-            questions, 40_000, max_records=2,
+            questions, 60_000, max_records=3,
         )
         repository_ids = {item["id"] for item in repositories}
+        screening_claims = {}
+        reserve_papers = []
+        screening_basis = "deterministic_fallback"
+        presented_papers = [w["id"] for w in works if w["kind"] == "paper"]
+        presented_repos = [w["id"] for w in works if w["kind"] == "repo"]
         if not self.row["demo"] and questions:
             try:
                 screening = self.models.reason(
-                    self.run, f"model:screen:v2:{index}", ReadingShortlist,
-                    "Select up to four papers and up to two repositories most likely to resolve the synopsis contribution claims. "
-                    "Prioritize mechanisms and plausible competing approaches over title similarity. "
+                    self.run, f"model:screen:v3:{index}", ReadingShortlist,
+                    "Select up to fourteen papers (your top primary picks followed by up to four claim-linked backup reserves) "
+                    "and up to three repositories most likely to resolve the synopsis contribution claims, "
+                    "ordered from highest priority to lowest. Prioritize mechanisms and plausible competing approaches over title similarity. "
+                    "Prefer candidates with accessible open full-text PDFs among similarly relevant papers. "
                     "References cited by the proposal are leads, not automatically the closest work. "
-                    "Include a plausible alternate-terminology candidate when available. For each selected work "
+                    "Include plausible alternate-terminology candidates when available. For each selected work "
                     "cite the claims it can test and explain the selection. Exclude generic link collections and "
                     "unrelated repositories. A public repository is not relevant merely because it contains a keyword. "
                     "Use only supplied IDs.",
@@ -332,18 +655,33 @@ class Evaluation:
                 chosen = [item for item in screening["selected"] if item["work"] in eligible
                           and set(item["claims"]) <= claims]
                 if chosen or not screening["selected"]:
-                    closest = set(list(dict.fromkeys(item["work"] for item in chosen
-                                                     if eligible[item["work"]] == "paper"))[:4])
+                    screening_basis = "model"
+                    ranked_papers = list(dict.fromkeys(
+                        item["work"] for item in chosen if eligible[item["work"]] == "paper"
+                    ))
+                    ordered_papers = ranked_papers[:10]
+                    reserve_papers = ranked_papers[10:14]
+                    closest = set(ordered_papers)
                     repository_ids = set(list(dict.fromkeys(item["work"] for item in chosen
-                                                            if eligible[item["work"]] == "repo"))[:2])
+                                                            if eligible[item["work"]] == "repo"))[:3])
+                    screening_claims = {item["work"]: item["claims"] for item in chosen}
                     self.save(f"screening:{index}", [item for item in chosen
-                              if item["work"] in closest | repository_ids])
+                              if item["work"] in closest | set(reserve_papers) | repository_ids])
             except Blocked as error:
                 if error.status == "cancelled":
                     raise
                 self.save(f"screening_limit:{index}", str(error))
+        self.save(f"screening_meta:{index}", {
+            "basis": screening_basis,
+            "presented_papers": presented_papers,
+            "presented_repos": presented_repos,
+            "primary_papers": ordered_papers,
+            "reserve_papers": reserve_papers,
+            "selected_repos": sorted(repository_ids),
+        })
+        repo_targets = []
         papers_to_read = []
-        for work in works:
+        for position, work in enumerate(works):
             self.store.boundary(self.run)
             prior = prior_sources.get(work["id"], {})
             if work["kind"] == "repo" and prior.get("readme"):
@@ -354,26 +692,105 @@ class Evaluation:
                           for key in ("url", "pdf", "version", "doi", "archive"))):
                 work = {**prior, **work}
             if work["id"] in repository_ids and not work.get("readme"):
-                work = self.research.readme(self.run, work)
-                if work.get("readme") and not self.row["demo"]:
-                    terms = [attempt["terms"] for attempt in attempts if attempt["source"] == "github"]
-                    work = self.research.inspect_repository(self.run, work, terms)
-            position = len(result)
+                repo_targets.append((position, work))
             if work["id"] in closest and not work.get("reading"):
                 papers_to_read.append((position, work))
             result.append({**work, "comparison_selected": work["id"] in closest or bool(work.get("readme"))})
+
+        def inspect_repo(entry):
+            position, item = entry
+            item = self.research.readme(self.run, item)
+            if item.get("readme") and not self.row["demo"]:
+                terms = [attempt["terms"] for attempt in attempts if attempt["source"] == "github"]
+                item = self.research.inspect_repository(self.run, item, terms)
+            return position, item
+
+        def read_entry(entry):
+            position, item = entry
+            return position, read_paper(self.run, item, self.research, self.models, self.store, questions)
+
+        for position, repo_work in repo_targets:
+            _, repo_work = inspect_repo((position, repo_work))
+            result[position] = {**repo_work, "comparison_selected": repo_work["id"] in closest or bool(repo_work.get("readme"))}
+
         if len(papers_to_read) == 1:
-            position, work = papers_to_read[0]
-            reading = read_paper(self.run, work, self.research, self.models, self.store, questions)
-            result[position] = {**work, "reading": reading, "comparison_selected": True}
+            position, reading = read_entry(papers_to_read[0])
+            result[position] = {**result[position], "reading": reading, "comparison_selected": True}
         elif len(papers_to_read) > 1:
-            def read_entry(entry):
-                _, item = entry
-                return read_paper(self.run, item, self.research, self.models, self.store, questions)
-            with ThreadPoolExecutor(max_workers=min(3, len(papers_to_read))) as pool:
-                readings = list(pool.map(read_entry, papers_to_read))
-            for (position, work), reading in zip(papers_to_read, readings, strict=True):
-                result[position] = {**work, "reading": reading, "comparison_selected": True}
+            with ThreadPoolExecutor(max_workers=min(6, len(papers_to_read))) as pool:
+                for position, reading in pool.map(read_entry, papers_to_read):
+                    result[position] = {**result[position], "reading": reading, "comparison_selected": True}
+
+        def is_readable_paper(item):
+            return item["kind"] == "paper" and any(
+                p["status"] == "oriented" for p in item.get("reading", {}).get("pages", [])
+            )
+
+        def has_likely_pdf(item):
+            return bool(
+                item.get("pdf")
+                or item.get("archive")
+                or any(v.get("pdf") for v in item.get("versions", []))
+                or "arxiv.org" in item.get("url", "")
+            )
+
+        # Backfill open-PDF deep-reading slots if shortlisted papers failed PDF access, updating claim coverage per batch.
+        target_readable = min(len(ordered_papers), 8) if ordered_papers and hasattr(self.research, "resolve_pdf") else 0
+        if target_readable:
+            readable_count = sum(1 for item in result if is_readable_paper(item))
+            attempted = {pos for pos, _ in papers_to_read}
+            backups = [
+                (pos, item) for pos, item in enumerate(result)
+                if item["kind"] == "paper" and pos not in attempted and not item.get("reading")
+            ]
+            reserve_order = {wid: idx for idx, wid in enumerate(reserve_papers)}
+            lost_claims = {
+                cid for pos, _ in papers_to_read
+                if not is_readable_paper(result[pos])
+                for cid in screening_claims.get(result[pos]["id"], [])
+            }
+            while readable_count < target_readable and backups:
+                covered_claims = {
+                    cid for item in result
+                    if is_readable_paper(item)
+                    for cid in screening_claims.get(item["id"], [])
+                }
+                outstanding_claims = lost_claims - covered_claims
+                claim_queries = [item["text"] for item in proposal if item["id"] in outstanding_claims] or questions
+                if claim_queries:
+                    matched_records, _ = evidence_packet(
+                        [dict(id=item["id"], text=item["title"], passage=item["text"]) for _, item in backups],
+                        claim_queries, 160_000, max_records=len(backups),
+                    )
+                    rank_by_id = {row["id"]: idx for idx, row in enumerate(matched_records)}
+                    matched_ids = {row["id"] for row in matched_records}
+                else:
+                    rank_by_id, matched_ids = {}, set()
+                backups.sort(key=lambda pair: (
+                    not bool(outstanding_claims.intersection(screening_claims.get(pair[1]["id"], ()))),
+                    pair[1]["id"] not in reserve_order,
+                    reserve_order.get(pair[1]["id"], 999),
+                    rank_by_id.get(pair[1]["id"], 999) if pair[1]["id"] in matched_ids else 999,
+                    not has_likely_pdf(pair[1]),
+                    pair[0],
+                ))
+                need = target_readable - readable_count
+                batch_entries = backups[:need]
+                backups = backups[need:]
+                if len(batch_entries) == 1:
+                    outcomes = [read_entry(batch_entries[0])]
+                else:
+                    with ThreadPoolExecutor(max_workers=min(5, len(batch_entries))) as pool:
+                        outcomes = list(pool.map(read_entry, batch_entries))
+                for position, reading in outcomes:
+                    result[position] = {
+                        **result[position],
+                        "reading": reading,
+                        "comparison_selected": True,
+                        "backfilled": True,
+                    }
+                    if is_readable_paper(result[position]):
+                        readable_count += 1
         self.save(f"works:{index}", {"selected": result, "found": found})
 
     def compare(self, state):
@@ -392,6 +809,7 @@ class Evaluation:
         if index:
             previous = {work["id"]: work for work in self.selected(index - 1)}
             unchanged = {work["id"] for work in current["selected"] if work["id"] in previous
+                         and self.get(f"compare_limit:{index - 1}:{work['id']}") is None
                          and work_evidence([work]) == work_evidence([previous[work["id"]]])
                          and self.coverage([work]) == self.coverage([previous[work["id"]]])}
             comparisons.extend(row for row in self.get(f"analysis:{index - 1}")["comparisons"]
@@ -402,32 +820,7 @@ class Evaluation:
             work_comparisons, work_candidates, work_follow_up = [], [], []
             evidence = work_evidence([work])
             for batch, packet in enumerate(record_batches(evidence)):
-                task = (
-                    "Compare every material synopsis contribution with this work, separating problem, mechanism, "
-                    "inputs, outputs, assumptions, deployment and evaluation. Return a row for each relevant "
-                    "contribution that this work actually addresses, including unknown when its material relation "
-                    "is unresolved. Omit unrelated constraints rather than filling an all-to-all matrix. "
-                    "Compare the documented feature, not whether the paper describes this particular proposal. "
-                    "A shared metric or mechanism is partial_overlap even when other settings differ; quote the "
-                    "matching portion on each side. For example, two documents explicitly using calibration-only "
-                    "thresholds share that feature even if their datasets and calibration fractions differ. "
-                    "A documented contrast likewise compares two affirmative descriptions, without requiring "
-                    "either document to mention the other. Reserve overlap for the whole claimed contribution. "
-                    "Use affirmative source evidence with surrounding qualifications. No absence or novelty claim "
-                    "from unread pages. Include exact claim/work/source IDs. Confirmed visual relations and verified "
-                    "transcriptions are eligible evidence. Ignore unconfirmed observations. "
-                    "For a resolved relationship supply shared_feature or documented_contrast with exact quotations "
-                    "and evidence IDs from both documents. For a confirmed visual relation cite its ID and leave "
-                    "that side's quotation empty. Without two-sided evidence use unknown. "
-                    "Both proof fields must appear; at least one must contain the quoted pair for a resolved "
-                    "relationship. Set the unused field to null. Do not omit proof for an obvious shared feature. "
-                    "The synopsis quotation must occur in that comparison claim's own passage, not just elsewhere "
-                    "in the synopsis. Use a separate row with the correct claim ID for a different commitment. "
-                    "Return no candidate changes yet. Request follow-up searches only for material unresolved issues."
-                    " If a material claim needs deeper interpretation of a specific paper page, give its exact "
-                    "claim ID, document (paper or supplement), original page and question in reading_requests. "
-                    "Otherwise return an empty list."
-                )
+                task = COMPARE_TASK
                 result = self.models.reason(
                     self.run, f"model:compare:v5:{index}:{work['id']}:{batch}", Analysis, task,
                     {"proposal": claims, "synopsis_text": synopsis,
@@ -468,7 +861,9 @@ class Evaluation:
                         result = self.models.reason(
                             self.run, f"model:compare-focused:v2:{index}:{work['id']}:{batch}", Analysis,
                             task + " This includes the requested targeted rereading. Resolve what it establishes; "
-                            "leave any remaining material question unknown. No further reading round is available.",
+                            "when cited text or confirmed visual observations establish a shared feature or contrast, "
+                            "state clearly what that verified feature establishes without framing unrelated unstated "
+                            "details as ambiguous. Leave any remaining unresolved claims unknown. No further reading round is available.",
                             {"proposal": claims, "synopsis_text": synopsis, "works": [source_summary(work)],
                              "evidence": packet, "source_coverage": self.coverage([work])})
                     else:
@@ -482,12 +877,48 @@ class Evaluation:
                 work_follow_up.extend(grounded["follow_up"])
             return work, work_comparisons, work_candidates, work_follow_up
 
+        def run_compare_target(work):
+            try:
+                return compare_work(work), None
+            except Blocked as error:
+                if error.status == "cancelled" or error.status in ("waiting_retry", "needs_input"):
+                    raise
+                return (work, [], [], []), (work, error)
+
         try:
             if len(targets) <= 1:
-                outcomes = [compare_work(w) for w in targets]
+                wrapped = [(compare_work(w), None) for w in targets]
             else:
-                with ThreadPoolExecutor(max_workers=min(3, len(targets))) as pool:
-                    outcomes = list(pool.map(compare_work, targets))
+                with ThreadPoolExecutor(max_workers=min(6, len(targets))) as pool:
+                    wrapped = list(pool.map(run_compare_target, targets))
+            failed_targets = [err for _, err in wrapped if err is not None]
+            succeeded = [outcome for outcome, err in wrapped if err is None]
+            if targets and not succeeded and failed_targets:
+                raise failed_targets[0][1]
+            outcomes = succeeded
+            screening_map = {
+                row["work"]: row.get("claims", []) for row in self.get(f"screening:{index}", [])
+            }
+            proposal_claim_ids = {c["id"] for c in claims}
+            for failed_work, err in failed_targets:
+                target_claims = [cid for cid in screening_map.get(failed_work["id"], []) if cid in proposal_claim_ids]
+                attribution = "screening" if target_claims else "work_only"
+                self.save(f"compare_limit:{index}:{failed_work['id']}", {
+                    "work": failed_work["id"],
+                    "title": failed_work["title"],
+                    "error": str(err),
+                    "claims": target_claims,
+                    "attribution": attribution,
+                })
+                for cid in target_claims:
+                    comparisons.append({
+                        "claim": cid,
+                        "work": failed_work["id"],
+                        "relationship": "unknown",
+                        "reason": f"Comparison was interrupted ({err}).",
+                        "evidence": [],
+                        "uncertainty": [f"Operational comparison failure on {failed_work['title']}."],
+                    })
         except Blocked as error:
             if error.status == "cancelled" or index == 0:
                 raise
@@ -564,6 +995,14 @@ class Evaluation:
                 follow.append(query)
                 seen.add(key)
         if follow:
+            unresolved_claims = sorted({
+                c["claim"] for c in result.get("comparisons", [])
+                if c.get("relationship") == "unknown" and c.get("claim")
+            })
+            self.save(f"refinement_meta:{index + 1}", {
+                "unresolved_claims": unresolved_claims,
+                "queries": follow,
+            })
             self.save(f"refinement:{index + 1}", follow)
             return "refine"
         return "next"
@@ -600,20 +1039,30 @@ class Evaluation:
                 self.save("candidate_limit", str(error))
             self.save("candidate_generation", result)
         result = self.get("candidate_generation")
-        records = []
-        expanded = False
-        for i, candidate in enumerate(result["candidates"], 1):
-            cid = f"{self.run}:R{i}"
-            primary = [
-                self.research.search(self.run, query["source"], query["terms"], f"counter:{cid}")
-                for query in candidate["queries"]
+        search_tasks = [
+            (f"{self.run}:R{i}", query["source"], query["terms"])
+            for i, candidate in enumerate(result["candidates"], 1)
+            for query in candidate["queries"]
+        ]
+        if len(search_tasks) > 1:
+            with ThreadPoolExecutor(max_workers=min(6, len(search_tasks))) as pool:
+                records = list(pool.map(
+                    lambda task: self.research.search(self.run, task[1], task[2], f"counter:{task[0]}"),
+                    search_tasks,
+                ))
+        else:
+            records = [
+                self.research.search(self.run, source, terms, f"counter:{cid}")
+                for cid, source, terms in search_tasks
             ]
-            records.extend(primary)
-            if not expanded:
-                seed = next((w["scholar"] for a in primary for w in a["works"] if w["scholar"]), "")
-                if seed:
-                    records.append(self.research.search(self.run, "related", seed, f"counter:{cid}"))
-                    expanded = True
+        seen_seeds = set()
+        for i in range(1, len(result["candidates"]) + 1):
+            cid = f"{self.run}:R{i}"
+            cand_records = [rec for (task_cid, _, _), rec in zip(search_tasks, records) if task_cid == cid]
+            seed = next((w["scholar"] for a in cand_records for w in a["works"] if w["scholar"]), "")
+            if seed and seed not in seen_seeds:
+                seen_seeds.add(seed)
+                records.append(self.research.search(self.run, "related", seed, f"counter:{cid}"))
         self.save("counter_attempts", list({a["id"]: a for a in records}.values()))
         works, _ = fuse(records, self.run, limit=sum(len(record["works"]) for record in records))
         discovery = self.selected(index)
@@ -644,13 +1093,28 @@ class Evaluation:
                 if error.status == "cancelled":
                     raise
                 self.save("counter_screening_limit", str(error))
-        for position, work in enumerate(new_works):
+        questions = [candidate["mechanism"] for candidate in result["candidates"] if candidate.get("mechanism")]
+
+        def acquire_counter(entry):
+            position, work = entry
             if work["kind"] == "repo":
-                new_works[position] = self.research.readme(self.run, work, counter=True)
-            elif work["id"] in paper_ids and hasattr(self.research, "resolve_pdf"):
-                questions = [candidate["mechanism"] for candidate in result["candidates"] if candidate.get("mechanism")]
-                new_works[position] = {**work, "reading": read_paper(
+                return position, self.research.readme(self.run, work, counter=True)
+            if work["id"] in paper_ids and hasattr(self.research, "resolve_pdf"):
+                return position, {**work, "reading": read_paper(
                     self.run, work, self.research, self.models, self.store, questions)}
+            return position, work
+
+        counter_targets = [
+            (position, work) for position, work in enumerate(new_works)
+            if work["kind"] == "repo" or (work["id"] in paper_ids and hasattr(self.research, "resolve_pdf"))
+        ]
+        if len(counter_targets) == 1:
+            position, updated = acquire_counter(counter_targets[0])
+            new_works[position] = updated
+        elif len(counter_targets) > 1:
+            with ThreadPoolExecutor(max_workers=min(5, len(counter_targets))) as pool:
+                for position, updated in pool.map(acquire_counter, counter_targets):
+                    new_works[position] = updated
         self.save("counter_works", new_works)
 
     @staticmethod
@@ -756,22 +1220,38 @@ class Evaluation:
                              if item["assertion"] == row["id"]) != "unknown"]
         semantic = []
         comparison_issues = []
-        for batch, unit in enumerate(record_batches(material, 24_000, max_records=24)):
+        batches = list(enumerate(record_batches(material, 24_000, max_records=24)))
+
+        def check_batch(entry):
+            batch, unit = entry
+            scoped = scoped_verification_inputs(inputs, unit, analysis["comparisons"])
             try:
-                semantic.extend(self.models.reason(
+                return self.models.reason(
                     self.run, f"model:check-comparisons:v3:{index}:{batch}", AssertionVerification,
-                    "Check the supplied comparisons against original synopsis and source passages. "
+                    "Check the supplied comparisons against original synopsis and source passages (including confirmed visual observations). "
                     "Quotation existence was checked in code; now check whether the claimed relationship follows. "
-                    "A shared feature is not whole-system equivalence; a documented contrast is not proof of absence "
-                    "or novelty. Mark overstated relationships unsupported and ambiguous ones uncertain. "
+                    "For partial_overlap or supported_difference, verify whether the documented shared_feature or documented_contrast "
+                    "itself follows from the cited synopsis and source evidence; do not mark a supported feature uncertain merely because "
+                    "details outside that feature remain unstated. A shared feature is not whole-system equivalence; a documented contrast "
+                    "is not proof of absence or novelty. Mark overstated relationships unsupported and genuinely ambiguous ones uncertain. "
                     "Return one finding for each assertion ID; no qualified inferences are needed.",
-                    {**inputs, "assertions": unit, "comparisons": analysis["comparisons"]},
-                )["findings"])
+                    scoped,
+                )["findings"], None
             except Blocked as error:
                 if error.status == "cancelled":
                     raise
                 self.save(f"comparison_limit:{index}:{batch}", str(error))
-                comparison_issues.append(str(error))
+                return [], str(error)
+
+        if len(batches) <= 1:
+            batch_results = [check_batch(b) for b in batches]
+        else:
+            with ThreadPoolExecutor(max_workers=min(4, len(batches))) as pool:
+                batch_results = list(pool.map(check_batch, batches))
+        for rows, issue in batch_results:
+            semantic.extend(rows)
+            if issue:
+                comparison_issues.append(issue)
         from collections import Counter
         counts = Counter(row["assertion"] for row in semantic)
         checked_semantics = {row["assertion"]: row for row in semantic if counts[row["assertion"]] == 1}
@@ -791,6 +1271,21 @@ class Evaluation:
         self.save(f"comparison_issues:{index}", comparison_issues)
         self.save(f"checked_analysis:{index}", analysis)
 
+    def interrupted_comparisons(self, index):
+        with self.store.db() as db:
+            rows = db.execute(
+                "SELECT output FROM operations WHERE evaluation=? AND name LIKE ?",
+                (self.run, f"compare_limit:{index}:%"),
+            ).fetchall()
+        items = []
+        for (raw,) in rows:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                items.append(data)
+            else:
+                items.append({"work": None, "title": None, "error": str(data), "claims": [], "attribution": "work_only"})
+        return items
+
     def assess(self, state):
         if self.get("panel") is not None:
             return
@@ -798,6 +1293,7 @@ class Evaluation:
         self.check_comparisons(index)
         inputs, _, _, _ = self.prepared_evidence(index)
         analysis = self.analysis(index)
+        interrupted = self.interrupted_comparisons(index)
         self.save("panel", self.models.reason(
             self.run, "model:assessment:v1", PanelAssessment,
             "Assess all five rubric criteria exactly once using the complete original synopsis, confirmed visuals "
@@ -810,8 +1306,10 @@ class Evaluation:
             "State contribution_basis: educational for attributed replication, engineering for a supported integration, "
             "scientific for a claimed new research mechanism, otherwise unresolved. List the comparison assertion IDs "
             "material to that contribution. Educational merit does not establish scientific originality. "
-            "Review candidate prior art with concrete feature relationships; no search hit alone proves equivalence.",
+            "Review candidate prior art with concrete feature relationships; no search hit alone proves equivalence. "
+            "Do not treat interrupted_comparisons as resolved or non-overlapping.",
             {**inputs, "rubric": RUBRIC, "comparisons": analysis["comparisons"],
+             "interrupted_comparisons": interrupted,
              "constraints": self.row["constraints"],
              "candidates": {f"{self.run}:R{i}": row for i, row in enumerate(analysis["candidates"], 1)},
              "works": [source_summary(w) for w in self.inputs(index)[0]],
@@ -894,8 +1392,17 @@ class Evaluation:
         material = set(panel.get("material_comparisons", [])) | {
             row["assertion"] for row in analysis["comparisons"] if row["claim"] in contribution_ids
         }
+        interrupted = self.interrupted_comparisons(index)
+        unrecovered_material = any(
+            item.get("attribution") == "work_only"
+            or bool(contribution_ids.intersection(item.get("claims", [])))
+            for item in interrupted
+        )
         scientific_unresolved = panel["contribution_basis"] in ("scientific", "unresolved") and (
-            not material or any(ref not in comparison_ids or comparison_ids[ref]["relationship"] == "unknown" for ref in material))
+            not material
+            or unrecovered_material
+            or any(ref not in comparison_ids or comparison_ids[ref]["relationship"] == "unknown" for ref in material)
+        )
         if scientific_unresolved:
             for row in final:
                 if row["criterion"] == "contribution" and row["assessment"] == "sound":
@@ -910,21 +1417,44 @@ class Evaluation:
         other = [row for row in assertions if row["type"] != "comparison"]
         verification = {"judgments": final, "findings": comparison_findings, "qualified_inferences": []}
         assertion_issue = None
+        source_owner = {row["id"]: row["work"] for row in evidence if row.get("work")}
         if other:
-            try:
-                for batch, unit in enumerate(record_batches(other, 24_000, max_records=24)):
-                    checked = self.models.reason(
-                        self.run, f"model:check-assertions:v1:{batch}", AssertionVerification,
-                        "Check every assertion against its complete cited passages and original synopsis. "
-                        "Use unsupported for overclaims, uncertain for missing evidence, and qualify partially "
-                        "supported statements. Never certify novelty or infer absence from incomplete coverage.",
-                        {**inputs, "assertions": unit},
-                    )
-                    by_id = {row["id"]: row for row in unit}
-                    for finding in checked["findings"]:
-                        assertion = by_id.get(finding["assertion"])
-                        if assertion and finding["status"] == "supported" and not set(assertion["evidence"]) <= evidence_ids:
+            batches = list(enumerate(record_batches(other, 24_000, max_records=24)))
+
+            def check_other(entry):
+                batch, unit = entry
+                checked = self.models.reason(
+                    self.run, f"model:check-assertions:v1:{batch}", AssertionVerification,
+                    "Check every assertion against its complete cited passages and original synopsis. "
+                    "Use unsupported for overclaims, uncertain for missing evidence, and qualify partially "
+                    "supported statements. Never certify novelty or infer absence from incomplete coverage.",
+                    scoped_verification_inputs(inputs, unit),
+                )
+                by_id = {row["id"]: row for row in unit}
+                for finding in checked["findings"]:
+                    assertion = by_id.get(finding["assertion"])
+                    if assertion and finding["status"] == "supported":
+                        if not set(assertion["evidence"]) <= evidence_ids:
                             finding.update(status="uncertain", reason="A cited observation could not be confirmed.")
+                            continue
+                        allowed_works = (
+                            ({assertion["work"]} if assertion.get("work") else set())
+                            | set(assertion.get("related_works", []))
+                        )
+                        if allowed_works and any(
+                            ref in source_owner and source_owner[ref] not in allowed_works
+                            for ref in assertion["evidence"]
+                        ):
+                            finding.update(status="uncertain", reason="Cited source evidence does not match the named work.")
+                return checked
+
+            try:
+                if len(batches) <= 1:
+                    checked_list = [check_other(b) for b in batches]
+                else:
+                    with ThreadPoolExecutor(max_workers=min(4, len(batches))) as pool:
+                        checked_list = list(pool.map(check_other, batches))
+                for checked in checked_list:
                     verification["findings"].extend(checked["findings"])
                     verification["qualified_inferences"].extend(checked["qualified_inferences"])
             except Blocked as error:
@@ -975,19 +1505,30 @@ class Evaluation:
                      or (record["grounding"] == "verified_transcription" and record.get("transcription")))
             ]
             return {**frozen, "records": records}, set(eligible) - {record["id"] for record in records}
-        records, uncertainties = [], []
-        for page in pages:
+        def review_page(page):
             page_items = [item for item in reviewable if item["locator"] == page]
             try:
                 finding, image_hash = confirm_observations(
                     self.models, self.run, f"model:visual:v3:{page}", raw, page, page_items)
+                return page, page_items, finding, image_hash, None
             except Blocked as error:
                 if error.status == "cancelled":
                     raise
-                uncertainties.append(f"Page {page}: {error}")
-                break
+                return page, page_items, None, None, ("blocked", f"Page {page}: {error}")
             except (RuntimeError, ValueError):
-                uncertainties.append(f"Page {page} could not be rendered.")
+                return page, page_items, None, None, ("render", f"Page {page} could not be rendered.")
+
+        if len(pages) <= 1:
+            page_results = [review_page(p) for p in pages]
+        else:
+            with ThreadPoolExecutor(max_workers=min(3, len(pages))) as pool:
+                page_results = list(pool.map(review_page, pages))
+        records, uncertainties = [], []
+        for page, page_items, finding, image_hash, err in page_results:
+            if err:
+                uncertainties.append(err[1])
+                if err[0] == "blocked":
+                    break
                 continue
             uncertainties.extend(finding["uncertainties"])
             for item in page_items:
@@ -1035,6 +1576,22 @@ class Evaluation:
             limitations.append("Disputed rubric findings: " + verified["defect_issue"])
         limitations.extend("Prior-work relationship check: " + message
                            for message in self.get(f"comparison_issues:{index}", []))
+        limit_rows = self.interrupted_comparisons(index)
+        with self.store.db() as db:
+            timing_rows = [
+                json.loads(r[0]) for r in db.execute(
+                    "SELECT output FROM operations WHERE evaluation=? AND name LIKE 'timing:attempt:%'",
+                    (self.run,),
+                ).fetchall()
+            ]
+        for item in limit_rows:
+            title = item.get("title") or item.get("work") or "source"
+            if item.get("attribution") == "work_only":
+                limitations.append(f"Interrupted comparison ({title}; affected claims unattributed): {item.get('error')}")
+            elif item.get("work"):
+                limitations.append(f"Interrupted comparison ({title}): {item.get('error')}")
+            else:
+                limitations.append(f"Interrupted comparison: {item.get('error')}")
         if any(a["status"] != "success" for a in attempts):
             limitations.append(
                 "One or more discovery or counter-search requests failed. See the search log."
@@ -1042,6 +1599,49 @@ class Evaluation:
         complete = bool(verified and verified["complete"])
         blocker = (issue or (verified or {}).get("defect_issue") or
                    (verified or {}).get("comparison_issue")) if not complete else None
+        selected_works = self.get(f"works:{index}", {}).get("selected", [])
+        counter_works = self.get("counter_works", [])
+        screening_entries = []
+        meta_rounds, input_rounds, limit_rounds = {}, {}, {}
+        for r in range(index + 1):
+            screening_entries.extend(self.get(f"screening:{r}", []))
+            if (sm := self.get(f"screening_meta:{r}")) is not None:
+                meta_rounds[r] = sm
+            if (si := self.get(f"input:model:screen:v3:{r}")) is not None:
+                input_rounds[r] = si
+            if (sl := self.get(f"screening_limit:{r}")) is not None:
+                limit_rounds[r] = sl
+        screening_meta = resolve_screening_meta(meta_rounds, input_rounds, limit_rounds)
+        checked_source = verified["analysis"] if verified else self.get(f"checked_analysis:{index}")
+        comparisons_verified = checked_source is not None
+        active_comparisons = (
+            checked_source.get("comparisons", [])
+            if checked_source is not None
+            else (self.get(f"analysis:{index}") or {}).get("comparisons", [])
+        )
+        current_findings = self.get(f"comparison_findings:{index}")
+        refinement = None
+        if index > 0 and ((ref_meta := self.get(f"refinement_meta:{index}")) or self.get(f"analysis:{index - 1}")):
+            earlier_checked = self.get(f"checked_analysis:{index - 1}")
+            earlier_source = earlier_checked or self.get(f"analysis:{index - 1}") or {}
+            refinement = compute_refinement_summary(
+                ref_meta,
+                active_comparisons,
+                current_verified=comparisons_verified,
+                current_findings=current_findings,
+                earlier_comparisons=earlier_source.get("comparisons", []),
+                earlier_verified=earlier_checked is not None,
+                earlier_findings=self.get(f"comparison_findings:{index - 1}"),
+            )
+        funnel = compute_funnel(
+            attempts, selected_works, counter_works=counter_works,
+            comparisons=active_comparisons, screening=screening_entries,
+            screening_meta=screening_meta, comparisons_verified=comparisons_verified,
+            comparison_findings=current_findings, refinement=refinement,
+        )
+        if timing_rows:
+            funnel["pacing_wait_seconds"] = round(sum(row.get("wait_seconds", 0) for row in timing_rows), 2)
+            funnel["provider_elapsed_seconds"] = round(sum(row.get("elapsed_seconds", 0) for row in timing_rows), 2)
         data = {
             "version": 1,
             "id": self.run,
@@ -1059,6 +1659,9 @@ class Evaluation:
             "incomplete_reason": None if complete else ("operational" if blocker else "substantive"),
             "incomplete_detail": blocker,
             "works": [report_work(w) for w in works],
+            "screening": screening_entries,
+            "interrupted_comparisons": limit_rows,
+            "funnel": funnel,
             "evidence": evidence,
             "searches": [
                 {**{k: v for k, v in a.items() if k != "works"}, "count": len(a["works"])}
@@ -1146,17 +1749,38 @@ def submit_frozen_assessment(store, source, request_id):
 
 def worker(store, once=False, transport=None):
     transport = transport or Transport()
+    concurrency = 1 if once else store.settings.worker_concurrency
     try:
         lock = portalocker.Lock(store.root / "worker.lock", timeout=0, fail_when_locked=True)
         with lock, sqlite3.connect(store.root / "checkpoints.sqlite", check_same_thread=False) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            store.recover_orphans()
             saver = SqliteSaver(db)
-            while True:
-                run = store.claim()
-                if run:
-                    evaluate(store, saver, run, transport)
-                if once:
-                    return run
-                if not run:
+            if concurrency <= 1:
+                while True:
+                    run = store.claim()
+                    if run:
+                        evaluate(store, saver, run, transport)
+                    if once:
+                        return run
+                    if not run:
+                        time.sleep(0.6)
+            active = {}
+
+            def run_slot(eval_id):
+                with sqlite3.connect(store.root / "checkpoints.sqlite", check_same_thread=False, timeout=15) as slot_db:
+                    evaluate(store, SqliteSaver(slot_db), eval_id, transport)
+
+            with ThreadPoolExecutor(max_workers=concurrency) as pool:
+                while True:
+                    for done in [fut for fut in list(active) if fut.done()]:
+                        active.pop(done)
+                        done.result()
+                    while len(active) < concurrency:
+                        run = store.claim(concurrent=bool(active))
+                        if not run:
+                            break
+                        active[pool.submit(run_slot, run)] = run
                     time.sleep(0.6)
     except portalocker.exceptions.LockException:
         raise Blocked("Another worker already holds the evaluation lock.") from None

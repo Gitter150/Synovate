@@ -19,7 +19,12 @@ FORMAT_FAILURES = {
     "json_invalid": "The model returned malformed JSON.",
     "intake_locator": "The interpretation used an invalid page or line reference. Use only original locators.",
     "repair_anchor": "A provisional concern requires both an exact synopsis anchor and its anchor_type.",
-    "comparison_proof": "For each resolved relationship fill shared_feature or documented_contrast with both evidence IDs and exact quotations. Use unknown only when that evidence is unavailable.",
+    "comparison_proof": (
+        "For each resolved relationship (overlap, partial_overlap, supported_difference), "
+        "fill shared_feature or documented_contrast as a non-null object with both evidence IDs and exact quotations "
+        "(or a confirmed visual evidence ID with an empty quote on that visual side). Never set both to null; "
+        "set relationship to unknown when evidence is unavailable."
+    ),
 }
 
 
@@ -174,9 +179,12 @@ class Gateway:
         index = 0
         for slot in range(len(history), min(max_attempts, ATTEMPTS)):
             self.store.boundary(evaluation)
+            pace_start = time.monotonic()
             self.pace("gemini:spacing" if route == "gemini" else route, spacing)
+            wait_seconds = round(time.monotonic() - pace_start, 3)
             label, secret = available[index]
             attempt = self.reserve(evaluation, attempt_operation, route, kind, label, tokens, charge, smoke, bool(repair), counter)
+            call_start = time.monotonic()
             try:
                 if preflight:
                     preflight()
@@ -185,9 +193,11 @@ class Gateway:
                 self.record_error(attempt, 0)
                 raise
             except ProviderError as error:
+                elapsed_seconds = round(time.monotonic() - call_start, 3)
                 self.record_error(attempt, error.cost, uncertain=error.code == "transport_timeout",
                                   diagnostic={"provider_code": error.code, "standby_eligible": error.switch,
-                                              "detail": error.detail})
+                                              "detail": error.detail, "wait_seconds": wait_seconds,
+                                              "elapsed_seconds": elapsed_seconds})
                 remaining = slot + 1 < min(max_attempts, ATTEMPTS)
                 if route == "gemini" and error.code in FALLBACK_ERRORS:
                     self.cooldown(self.credential_route(route, label, secret), error.delay or (600 if error.code in
@@ -212,14 +222,20 @@ class Gateway:
                     index += 1
                 time.sleep(max(error.delay, min(2, 0.25 * 2 ** (slot - len(history)))))
                 continue
+            elapsed_seconds = round(time.monotonic() - call_start, 3)
             metered = response if isinstance(response, MeteredResponse) else None
             result, actual = (response.result, response.cost) if metered else response
             actual_tokens = metered.tokens if metered else None
+            self.store.save(evaluation, f"timing:attempt:{attempt}", {
+                "route": route, "operation": operation,
+                "wait_seconds": wait_seconds, "elapsed_seconds": elapsed_seconds,
+            })
             if metered:
                 self.store.save(evaluation, f"route:attempt:{attempt}", {
                     "model": metered.model, "provider": metered.provider,
                     "generation_id": metered.generation_id, "route": route,
                     "tokens_reported": actual_tokens is not None, "cost_reported": actual is not None,
+                    "wait_seconds": wait_seconds, "elapsed_seconds": elapsed_seconds,
                 })
             codes, fields = [], []
             if schema:

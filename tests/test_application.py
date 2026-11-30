@@ -443,3 +443,152 @@ def test_status_reports_stage_revisit_and_queued_repass(settings):
     assert len(data["stage_history"]) == 6
     assert data["stage_history"][-1]["id"] == "discover"
     assert data["stage_history"][-1]["pass"] == 2
+
+
+def test_sources_inspected_and_concurrent_claims(settings):
+    store = Store(settings)
+    a, b = submit_demo(store, "conc-a"), submit_demo(store, "conc-b")
+    assert store.claim() == a
+    assert store.claim(concurrent=False) == a
+    assert store.claim(concurrent=True) == b
+    assert store.claim(concurrent=True) is None
+
+    store.save(a, "works:0", {
+        "found": 12,
+        "selected": [
+            {"id": f"{a}:W1", "kind": "paper", "comparison_selected": True,
+             "reading": {"pages": [{"page": 1, "status": "oriented"}], "observations": []}},
+            {"id": f"{a}:W2", "kind": "paper", "comparison_selected": True, "backfilled": True,
+             "reading": {"pages": [], "observations": [], "unread_reason": "No PDF"}},
+        ],
+    })
+    client = TestClient(create_app(settings), base_url="http://127.0.0.1")
+    payload = client.get(f"/api/evaluations/{a}").json()
+    assert payload["sources_inspected"] == 1
+    assert payload["funnel"]["retained"] == 2
+    assert payload["funnel"]["shortlisted"] == 2
+    assert payload["funnel"]["deeply_read"] == 1
+    assert payload["funnel"]["abstract_fallback"] == 1
+    assert payload["funnel"]["backfilled"] == 1
+    assert payload["funnel"]["pages_oriented"] == 1
+
+
+def test_worker_recovers_orphaned_running_rows_and_queue_exposes_stage(settings):
+    store = Store(settings)
+    orphan = submit_demo(store, "orphan")
+    active = submit_demo(store, "active")
+    with store.db(True) as db:
+        db.execute("UPDATE evaluations SET status='running', stage='acquire' WHERE id=?", (orphan,))
+    client = TestClient(create_app(settings), base_url="http://127.0.0.1")
+    before = {item["id"]: item for item in client.get("/api/queue").json()}
+    assert before[orphan]["stage"] == "acquire"
+    assert before[orphan]["stage_label"] == "Inspect source evidence"
+
+    assert worker(store, once=True) == active
+    assert store.get(orphan)["status"] == "failed"
+    assert "Worker stopped" in store.get(orphan)["error"]
+    assert store.get(active)["status"] == "completed"
+
+
+def test_funnel_reconciles_screened_pending_and_refinement_gains(settings):
+    from synovate.workflow import Evaluation
+
+    store = Store(settings)
+    run = submit_demo(store, "funnel-reconcile")
+    assert store.claim() == run
+    client = TestClient(create_app(settings), base_url="http://127.0.0.1")
+
+    w1_id, w2_id, w3_id, w4_id = f"{run}:W1", f"{run}:W2", f"{run}:W3", f"{run}:W4"
+    c1, c2 = f"{run}:S1", f"{run}:S2"
+    w1 = {"id": w1_id, "title": "Paper 1 Carried", "kind": "paper", "year": 2024, "url": "https://a", "keys": ["k1"],
+          "provenance": [], "version": "", "text": "", "comparison_selected": True,
+          "reading": {"url": "https://a.pdf", "sha256": "s1", "page_count": 2,
+                      "pages": [{"page": 1, "status": "oriented"}, {"page": 2, "status": "oriented"}],
+                      "observations": []}}
+    w2 = {"id": w2_id, "title": "Paper 2 Newly Resolved", "kind": "paper", "year": 2024, "url": "https://b", "keys": ["k2"],
+          "provenance": [], "version": "", "text": "", "comparison_selected": True,
+          "reading": {"url": "https://b.pdf", "sha256": "s2", "page_count": 1,
+                      "pages": [{"page": 1, "status": "oriented"}], "observations": []}}
+    w3 = {"id": w3_id, "title": "Paper 3 Reserve Unread", "kind": "paper", "year": 2024, "url": "https://c", "keys": ["k3"],
+          "provenance": [], "version": "", "text": "", "comparison_selected": False}
+    w4 = {"id": w4_id, "title": "Paper 4 Screened Unselected", "kind": "paper", "year": 2024, "url": "https://d", "keys": ["k4"],
+          "provenance": [], "version": "", "text": "", "comparison_selected": False}
+
+    store.save(run, "discovery:0", [{"id": "s0", "source": "openalex", "status": "success", "terms": "q", "works": [w1, w2, w3, w4]}])
+    store.save(run, "screening:0", [
+        {"work": w1_id, "claims": [c1], "reason": "Primary"},
+        {"work": w2_id, "claims": [c2], "reason": "Primary"},
+        {"work": w3_id, "claims": [c2], "reason": "Reserve"},
+    ])
+    store.save(run, "screening_meta:0", {
+        "basis": "model",
+        "presented_papers": [w1_id, w2_id, w3_id, w4_id],
+        "primary_papers": [w1_id, w2_id],
+        "reserve_papers": [w3_id],
+        "selected_repos": [],
+    })
+    store.save(run, "works:0", {"selected": [w1, w2, w3, w4], "found": 4})
+    store.save(run, "analysis:0", {"comparisons": [
+        {"claim": c1, "work": w1_id, "relationship": "partial_overlap", "reason": "Carried"},
+        {"claim": c2, "work": w2_id, "relationship": "unknown", "reason": "Need refine"},
+    ]})
+
+    # Before verification runs, raw comparisons must expose pending state rather than counting verified papers
+    pending_status = client.get(f"/api/evaluations/{run}").json()["funnel"]
+    assert pending_status["papers_screened"] == 4
+    assert pending_status["primary_papers"] == 2
+    assert pending_status["reserve_papers"] == 1
+    assert pending_status["papers_oriented"] == 2
+    assert pending_status["comparisons_status"] == "pending"
+    assert pending_status["papers_compared"] is None
+    assert pending_status["papers_pending"] == 1
+
+    # Round 1: w1 carries forward, w2 resolves c2 with a duplicate row, w3 has an unconfirmed claim, check_comparisons(0) never ran
+    store.save(run, "refinement:1", [{"source": "crossref", "terms": "follow"}])
+    store.save(run, "refinement_meta:1", {"unresolved_claims": [c1, c2], "queries": [{"source": "crossref", "terms": "follow"}]})
+    store.save(run, "works:1", {"selected": [w1, w2, w3, w4], "found": 4})
+    r1_comparisons = [
+        {"claim": c1, "work": w1_id, "assertion": f"{run}:C1", "relationship": "partial_overlap", "reason": "Carried"},
+        {"claim": c2, "work": w2_id, "assertion": f"{run}:C2", "relationship": "partial_overlap", "reason": "New match"},
+        {"claim": c2, "work": w2_id, "assertion": f"{run}:C2dup", "relationship": "partial_overlap", "reason": "Dup"},
+        {"claim": c1, "work": w3_id, "assertion": f"{run}:C3", "relationship": "partial_overlap", "reason": "Unconfirmed"},
+    ]
+    store.save(run, "checked_analysis:1", {"comparisons": r1_comparisons})
+    store.save(run, "comparison_findings:1", [
+        {"assertion": f"{run}:C1", "status": "supported", "reason": "ok"},
+        {"assertion": f"{run}:C2", "status": "supported", "reason": "ok"},
+        {"assertion": f"{run}:C2dup", "status": "supported", "reason": "ok"},
+        {"assertion": f"{run}:C3", "status": "uncertain", "reason": "unconfirmed"},
+    ])
+    store.save(run, "verified", {
+        "round": 1, "complete": True,
+        "analysis": {"comparisons": r1_comparisons, "gaps": []},
+        "review": {"verdict": "acceptable", "reason": "ok", "judgments": [], "originality": "O", "engineering": "E",
+                   "education": "Ed", "candidates": [], "unresolved": [], "contribution_basis": "educational"},
+        "recommendations": [], "assertions": [],
+    })
+
+    live_funnel = client.get(f"/api/evaluations/{run}").json()["funnel"]
+    exported_funnel = Evaluation(store, run, None).assemble(store.result(run, "verified"))["funnel"]
+    for f in (live_funnel, exported_funnel):
+        assert f["papers_screened"] == 4
+        assert f["screening_basis"] == "model"
+        assert f["primary_papers"] == 2
+        assert f["reserve_papers"] == 1
+        assert f["papers_oriented"] == 2
+        assert f["comparisons_status"] == "verified"
+        assert f["papers_compared"] == 2  # w1 + w2 only; w3 unconfirmed excluded
+        ref = f["refinement_summary"]
+        assert ref["resolved_comparisons"] == 1  # w1 carried (0) + w2 duplicate (0) + w3 unconfirmed (0)
+        assert ref["carried_forward"] == 1
+        assert ref["baseline_verified"] is False
+        assert "semantic verification" in ref["qualification"].lower()
+
+    # Older run lacking screening metadata must surface papers_screened=None / screening_basis="unavailable"
+    old_run = submit_demo(store, "legacy-old")
+    store.finish(run, "completed")
+    assert store.claim() == old_run
+    store.save(old_run, "works:0", {"found": 1, "selected": [{**w1, "id": f"{old_run}:W1"}]})
+    old_funnel = client.get(f"/api/evaluations/{old_run}").json()["funnel"]
+    assert old_funnel["papers_screened"] is None
+    assert old_funnel["screening_basis"] == "unavailable"

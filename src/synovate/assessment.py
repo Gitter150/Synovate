@@ -148,7 +148,8 @@ def checks(analysis, review, proposal_evidence, evidence, works, run):
             refs = [local_id(ref, sources, run) for ref in relation["evidence"]]
             if work is None or not refs or any(
                 ref is None or sources[ref]["work"] != work
-                or sources[ref]["access"] in ("metadata_only", "visual_observation")
+                or sources[ref]["access"] in ("metadata_only", "unverified_observation")
+                or (sources[ref]["access"] == "visual_observation" and not sources[ref].get("confirmed"))
                 for ref in refs
             ):
                 continue
@@ -556,6 +557,7 @@ def apply_comparison_checks(analysis, assertions, checks, sources, synopsis_pass
                 assertion.get("coverage_issue") or "The verifier did not establish a source-backed relationship."
             )))
             continue
+        requested_rel = row["relationship"]
         grounded_feature = False
         for field in ("shared_feature", "documented_contrast"):
             proof = row.get(field)
@@ -576,13 +578,14 @@ def apply_comparison_checks(analysis, assertions, checks, sources, synopsis_pass
                 row = {**row, "relationship": "partial_overlap" if field == "shared_feature" else field,
                        "reason": f"{label}: {proof['feature']}. {row['reason']}"}
             break
-        if not grounded_feature and row["relationship"] != "unknown":
+        if not grounded_feature and requested_rel != "unknown":
             row = {**row, "relationship": "unknown",
                    "reason": "The recovered source passage has no verified two-sided comparison."}
         item.update(relationship=row["relationship"], reason=row["reason"], evidence=list(dict.fromkeys(row["evidence"])))
         assertion.update(relationship=row["relationship"], text=row["reason"],
                          evidence=[assertion["claim"], *item["evidence"]])
-        support.append(dict(assertion=identifier, status="supported", reason=row["reason"]))
+        status = "uncertain" if (not grounded_feature and requested_rel != "unknown") else "supported"
+        support.append(dict(assertion=identifier, status=status, reason=row["reason"]))
     return support
 
 

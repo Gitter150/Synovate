@@ -79,6 +79,14 @@ class Settings:
         return self.get("SYNOVATE_PAID_FALLBACK_ENABLED", "true").lower() != "false"
 
     @property
+    def worker_concurrency(self):
+        try:
+            value = int(self.get("SYNOVATE_WORKER_CONCURRENCY", "2"))
+        except ValueError:
+            value = 2
+        return max(1, min(4, value))
+
+    @property
     def gemini(self):
         return self.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 

@@ -268,7 +268,29 @@ class Store:
                 )
             db.execute("UPDATE actions SET applied=1 WHERE id=?", (row["id"],))
 
-    def claim(self):
+    def recover_orphans(self):
+        """Reconcile any leftover running rows when a fresh worker holds worker.lock."""
+        now = time.time()
+        with self.db(True) as db:
+            owner_row = db.execute("SELECT owner FROM queue_slot WHERE id=1").fetchone()
+            owner = owner_row[0] if owner_row else None
+            rows = db.execute("SELECT id, request_id FROM evaluations WHERE status='running'").fetchall()
+            for row in rows:
+                if row["id"] == owner and not row["request_id"].startswith(("audit:", "smoke-")):
+                    continue
+                if row["request_id"].startswith(("audit:", "smoke-")):
+                    db.execute("UPDATE evaluations SET status='cancelled', updated=? WHERE id=?", (now, row["id"]))
+                else:
+                    db.execute(
+                        "UPDATE evaluations SET status='failed', error=?, updated=? WHERE id=?",
+                        ("Worker stopped before completing. Resume to continue.", now, row["id"]),
+                    )
+            if owner:
+                check = db.execute("SELECT status FROM evaluations WHERE id=?", (owner,)).fetchone()
+                if not check or check[0] != "running":
+                    db.execute("UPDATE queue_slot SET owner=NULL WHERE id=1")
+
+    def claim(self, concurrent=False):
         now = time.time()
         with self.db(True) as db:
             self.apply_actions(db)
@@ -277,10 +299,7 @@ class Store:
                 owner_row = db.execute(
                     "SELECT request_id, status FROM evaluations WHERE id=?", (owner,)
                 ).fetchone()
-                if not owner_row or owner_row["status"] in ("failed", "needs_input", "completed", "cancelled"):
-                    db.execute("UPDATE queue_slot SET owner=NULL WHERE id=1")
-                    owner = None
-                elif owner_row["status"] == "waiting_retry":
+                if not owner_row or owner_row["status"] in ("failed", "needs_input", "completed", "cancelled", "waiting_retry"):
                     db.execute("UPDATE queue_slot SET owner=NULL WHERE id=1")
                     owner = None
                 elif owner_row["request_id"].startswith(("audit:", "smoke-")):
@@ -301,6 +320,24 @@ class Store:
                     return None
                 owner = row[0]
                 db.execute("UPDATE queue_slot SET owner=? WHERE id=1", (owner,))
+                db.execute(
+                    "UPDATE evaluations SET status='running',error=NULL,updated=? WHERE id=?", (now, owner)
+                )
+                return owner
+            if concurrent:
+                row = db.execute(
+                    """SELECT id FROM evaluations WHERE deferred=0 AND id<>? AND
+                       (status='queued' OR (status='waiting_retry' AND retry_at>0 AND retry_at<=?))
+                       AND request_id NOT LIKE 'audit:%' AND request_id NOT LIKE 'smoke-%'
+                       ORDER BY position,id LIMIT 1""", (owner, now)
+                ).fetchone()
+                if not row:
+                    return None
+                chosen = row[0]
+                db.execute(
+                    "UPDATE evaluations SET status='running',error=NULL,updated=? WHERE id=?", (now, chosen)
+                )
+                return chosen
             row = db.execute("SELECT status,retry_at FROM evaluations WHERE id=?", (owner,)).fetchone()
             if row["status"] == "waiting_retry" and (not row["retry_at"] or row["retry_at"] > now):
                 return None

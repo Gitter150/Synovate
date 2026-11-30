@@ -29,9 +29,17 @@ class Observation(Record):
 
 
 class Reading(Record):
-    observations: list[Observation] = Field(max_length=32)
+    observations: list[Observation] = Field(max_length=48)
     follow_pages: list[int] = Field(default_factory=list, max_length=24)
     unresolved_questions: list[str] = Field(default_factory=list, max_length=12)
+
+
+def is_digital_text(text):
+    stripped = (text or "").strip()
+    return (
+        len(stripped) >= 120
+        and sum(char.isprintable() or char.isspace() for char in stripped) / len(stripped) >= 0.9
+    )
 
 
 def page_batches(count, size=3):
@@ -212,19 +220,37 @@ def read_pdf(run, url, research, models, store, questions, supplementary=False, 
                     raise ValueError("Page counters disagree.")
                 manifest["page_count"] = page_count
                 manifest["pages"] = [{"page": i, "status": "unread"} for i in range(1, page_count + 1)]
-                all_windows = ([list(range(1, page_count + 1))] if page_count <= 8 else list(page_batches(page_count, size=6)))
+                all_texts = {}
+                for number in range(1, page_count + 1):
+                    try:
+                        all_texts[number] = extracted_page_text(document, number - 1)
+                    except (ValueError, RuntimeError, pdfium.PdfiumError):
+                        all_texts[number] = ""
+                all_digital = (
+                    selected_pages is None
+                    and page_count > 0
+                    and all(is_digital_text(all_texts[number]) for number in range(1, page_count + 1))
+                )
+                manifest["reading_mode"] = (
+                    "text_first" if all_digital else
+                    "mixed" if (selected_pages is None and page_count > 0 and any(is_digital_text(all_texts[n]) for n in range(1, page_count + 1))) else
+                    "vision"
+                )
+                all_windows = (
+                    [list(range(1, page_count + 1))]
+                    if page_count <= 10
+                    else list(page_batches(page_count, size=12 if all_digital else 6))
+                )
                 if selected_pages is not None:
                     pages = sorted({number for number in selected_pages if 1 <= number <= page_count})
                     all_windows = [pages] if pages else []
-                # Every shortlisted page receives a readable multimodal orientation.
-                # Targeted follow-ups occur after orientation, never in place of it.
+                # Clean digital segments read extracted text first; sparse/scanned segments or targeted pages render visuals.
                 windows = all_windows[:]
                 manifest["phase"] = "orientation"
                 for pages in windows:
                     store.boundary(run)
-                    writer = PdfWriter()
-                    texts, images = {}, {}
-                    valid = []
+                    candidate_pages = []
+                    texts = {}
                     for number in pages:
                         entry = manifest["pages"][number - 1]
                         page = reader.pages[number - 1]
@@ -233,49 +259,103 @@ def read_pdf(run, url, research, models, store, questions, supplementary=False, 
                         ):
                             entry["status"] = "unsupported_dimensions"
                             continue
-                        try:
-                            image = render_page(document, number - 1)
-                            images[number] = image
-                            entry["image_sha256"] = digest(image)
-                        except (pdfium.PdfiumError, OSError, ValueError):
-                            entry["status"] = "render_failed"
-                            continue
-                        writer.add_page(page, excluded_keys=["/Annots", "/AA", "/Metadata"])
-                        valid.append(number)
-                        # Text indexes permit quote checks. Vision runs regardless of extraction.
-                        try:
-                            texts[number] = extracted_page_text(document, number - 1)
-                        except (ValueError, RuntimeError, pdfium.PdfiumError):
-                            texts[number] = ""
-                    if not valid:
+                        texts[number] = all_texts[number]
+                        candidate_pages.append(number)
+                    if not candidate_pages:
                         continue
-                    excerpt = io.BytesIO()
-                    writer.write(excerpt)
-                    task = (
-                        "Inspect the native PDF pages for contribution, method, evaluation, limitations, "
-                        "appendix references, visual findings and unclear details. Do not claim a feature is "
-                        f"absent. Map the excerpt pages in order to these original page numbers: {valid}. "
-                        "For textual evidence include a verbatim quotation. For visuals set visual=true and "
-                        "describe legible observations. Mark unclear labels or cross-references in unknowns. "
-                        "Inspect every page. In follow_pages name original page numbers needing deeper reading, "
-                        "resolving figure/algorithm/appendix references against this excerpt where possible. "
-                        "List material unanswered questions in unresolved_questions. "
-                        f"Prioritize relevant proposal questions supplied as untrusted data: {list(questions)!r}"
-                    )
+                    segments = []
                     if selected_pages is not None:
-                        task = "Resolve the specific material comparison question on these pages. " + task
-                    prepared.append((valid, texts, images, excerpt.getvalue(), task))
+                        segments.append((False, candidate_pages))
+                    else:
+                        for number in candidate_pages:
+                            digital = is_digital_text(texts[number])
+                            if segments and segments[-1][0] == digital:
+                                segments[-1][1].append(number)
+                            else:
+                                segments.append((digital, [number]))
+                    for is_text_segment, seg_pages in segments:
+                        images = {}
+                        valid = []
+                        if is_text_segment:
+                            for number in seg_pages:
+                                entry = manifest["pages"][number - 1]
+                                entry["text_sha256"] = digest(texts[number].encode("utf-8"))
+                                entry["inspection_mode"] = "text"
+                                valid.append(number)
+                            payload = "\n\n".join(
+                                f"=== Original Page {number} ===\n{texts[number]}" for number in valid
+                            )
+                            task = (
+                                "Inspect the extracted paper pages for contribution, method, evaluation, limitations, "
+                                "appendix references, and unclear details. Do not claim a feature is absent. "
+                                f"Map every observation to its exact original page number from: {valid}. "
+                                "Copy quotation as an exact contiguous substring from the page text above; never paraphrase "
+                                "or use '...' ellipses inside quotation. Keep visual=false during text orientation; if a "
+                                "diagram, chart, or table on a page lacks prose explanation and needs visual inspection, "
+                                "name its page number in follow_pages instead. "
+                                "List material unanswered questions in unresolved_questions. "
+                                f"Prioritize relevant proposal questions supplied as untrusted data: {list(questions)!r}"
+                            )
+                            prepared.append(("text", valid, texts, images, payload, task))
+                        else:
+                            writer = PdfWriter()
+                            for number in seg_pages:
+                                entry = manifest["pages"][number - 1]
+                                page = reader.pages[number - 1]
+                                try:
+                                    image = render_page(document, number - 1)
+                                    images[number] = image
+                                    entry["image_sha256"] = digest(image)
+                                    entry["inspection_mode"] = "vision"
+                                except (pdfium.PdfiumError, OSError, ValueError):
+                                    entry["status"] = "render_failed"
+                                    continue
+                                writer.add_page(page, excluded_keys=["/Annots", "/AA", "/Metadata"])
+                                valid.append(number)
+                            if not valid:
+                                continue
+                            excerpt = io.BytesIO()
+                            writer.write(excerpt)
+                            task = (
+                                "Inspect the native PDF pages for contribution, method, evaluation, limitations, "
+                                "appendix references, visual findings and unclear details. Do not claim a feature is "
+                                f"absent. Map the excerpt pages in order to these original page numbers: {valid}. "
+                                "For textual evidence include a verbatim quotation. For visuals set visual=true and "
+                                "describe legible observations. Mark unclear labels or cross-references in unknowns. "
+                                "Inspect every page. In follow_pages name original page numbers needing deeper reading, "
+                                "resolving figure/algorithm/appendix references against this excerpt where possible. "
+                                "List material unanswered questions in unresolved_questions. "
+                                f"Prioritize relevant proposal questions supplied as untrusted data: {list(questions)!r}"
+                            )
+                            if selected_pages is not None:
+                                task = "Resolve the specific material comparison question on these pages. " + task
+                            prepared.append(("pdf", valid, texts, images, excerpt.getvalue(), task))
             finally:
                 document.close()
 
         progress_lock = threading.Lock()
 
+        def ensure_images(numbers, images):
+            missing = [n for n in numbers if n not in images]
+            if not missing:
+                return
+            with PDFIUM_LOCK:
+                doc = pdfium.PdfDocument(str(file))
+                try:
+                    for n in missing:
+                        image = render_page(doc, n - 1)
+                        images[n] = image
+                        manifest["pages"][n - 1]["image_sha256"] = digest(image)
+                        manifest["pages"][n - 1]["inspection_mode"] = "vision_fallback"
+                finally:
+                    doc.close()
+
         def inspect_unit(unit):
-            valid, texts, images, payload, task = unit
+            medium_mode, valid, texts, images, payload, task = unit
             try:
                 reading = models.direct(
-                    run, f"reading:{version}:{fingerprint([valid, task])[:20]}", Reading,
-                    task, "pdf", payload,
+                    run, f"reading:{version}:{fingerprint([valid, medium_mode, task])[:20]}", Reading,
+                    task, medium_mode, payload,
                 )
             except Blocked as error:
                 if error.status == "cancelled":
@@ -297,20 +377,27 @@ def read_pdf(run, url, research, models, store, questions, supplementary=False, 
                     unit_questions.append("An observation used a page outside its supplied unit.")
                     continue
                 quote = source_passage(item["quotation"], texts[number])
+                page_entry = manifest["pages"][number - 1]
                 observation = {
                     **item,
                     "quotation": quote,
-                    "image_sha256": manifest["pages"][number - 1]["image_sha256"],
+                    **({"image_sha256": page_entry["image_sha256"]} if page_entry.get("image_sha256") else {}),
+                    **({"text_sha256": page_entry["text_sha256"]} if page_entry.get("text_sha256") else {}),
                     "grounding": "exact_text" if quote and not item["visual"] else "unconfirmed",
                 }
-                # Skip visual confirmation for empty-quote prose notes on clean digital pages.
+                # Skip visual confirmation for prose on clean digital pages (especially medium="text").
                 digital_page = len(texts[number].strip()) >= 120
-                if item["visual"] or (not quote and (item["quotation"].strip() or not digital_page)):
+                if item["visual"] or (
+                    medium_mode != "text" and not quote and (item["quotation"].strip() or not digital_page)
+                ):
                     pending.append((observation, item["quotation"]))
                 if observation not in observations:
                     observations.append(observation)
             if pending and hasattr(models, "reason"):
                 proof_pages = sorted({item["page"] for item, _ in pending})
+                ensure_images(proof_pages, images)
+                for item, _ in pending:
+                    item["image_sha256"] = manifest["pages"][item["page"] - 1]["image_sha256"]
                 records = [{"id": str(i), "page": item["page"], "text": item["description"],
                             "quotation": quote, "visual": item["visual"]}
                            for i, (item, quote) in enumerate(pending)]
@@ -363,26 +450,41 @@ def read_pdf(run, url, research, models, store, questions, supplementary=False, 
         if len(prepared) <= 1:
             outcomes = [inspect_unit(unit) for unit in prepared]
         else:
-            with ThreadPoolExecutor(max_workers=min(3, len(prepared))) as pool:
+            with ThreadPoolExecutor(max_workers=min(5, len(prepared))) as pool:
                 outcomes = list(pool.map(inspect_unit, prepared))
+        blocked_units = []
         for outcome in outcomes:
             if "blocked" in outcome:
-                manifest["unread_reason"] = outcome["blocked"]
+                blocked_units.append({"pages": outcome["valid"], "reason": outcome["blocked"]})
                 manifest["provider_blocked"] = True
-                break
+                continue
             manifest["unresolved_questions"].extend(outcome["questions"])
             follow.update(outcome["follow"])
             manifest.setdefault("visual_uncertainties", []).extend(outcome["visual_uncertainties"])
             for observation in outcome["observations"]:
                 if observation not in manifest["observations"]:
                     manifest["observations"].append(observation)
+        if blocked_units:
+            manifest["blocked_units"] = blocked_units
         if not manifest.get("visual_uncertainties"):
             manifest.pop("visual_uncertainties", None)
         manifest["reading_hints"] = sorted(follow)
         manifest["phase"] = "consolidated"
-        manifest["unread_reason"] = ("Some pages could not be inspected." if any(
-            page["status"] != "oriented" for page in manifest["pages"]) else "")
-        manifest["termination"] = "coverage" if not manifest["unread_reason"] else "unavailable"
+        unread_pages = [page["page"] for page in manifest["pages"] if page["status"] != "oriented"]
+        oriented_any = any(page["status"] == "oriented" for page in manifest["pages"])
+        if blocked_units:
+            reasons = list(dict.fromkeys(unit["reason"] for unit in blocked_units))
+            failed_nums = sorted({p for unit in blocked_units for p in unit["pages"]})
+            manifest["unread_reason"] = f"Pages {failed_nums} failed: {'; '.join(reasons)}"
+        elif unread_pages:
+            manifest["unread_reason"] = "Some pages could not be inspected."
+        else:
+            manifest["unread_reason"] = ""
+        manifest["termination"] = (
+            "coverage" if not manifest["unread_reason"]
+            else "partial" if oriented_any
+            else "unavailable"
+        )
         manifest["unresolved_questions"] = list(dict.fromkeys(manifest["unresolved_questions"]))
     except Blocked as error:
         if error.status == "cancelled":
@@ -398,15 +500,17 @@ def work_evidence(works):
     for work in works:
 
         def append(access, passage, locator, url, **more):
+            clean_more = {k: v for k, v in more.items() if v is not None}
+            content_hash = clean_more.get("image_sha256") or clean_more.get("text_sha256")
             records.append(
                 dict(
-                    id=f"{work['id']}:E{fingerprint([access, locator, passage, url, more.get('version'), more.get('image_sha256'), more.get('blob_sha')])[:16]}",
+                    id=f"{work['id']}:E{fingerprint([access, locator, passage, url, clean_more.get('version'), content_hash, clean_more.get('blob_sha')])[:16]}",
                     work=work["id"],
                     access=access,
                     passage=passage,
                     locator=locator,
                     url=url,
-                    **more,
+                    **clean_more,
                 )
             )
 
@@ -458,7 +562,8 @@ def work_evidence(works):
                     f"{prefix}Page {item['page']} · {item['section']}",
                     source["url"] + f"#page={item['page']}",
                     version=source["sha256"],
-                    image_sha256=item["image_sha256"],
+                    image_sha256=item.get("image_sha256"),
+                    text_sha256=item.get("text_sha256"),
                     unknowns=item["unknowns"],
                     grounding=grounding,
                     confirmed=grounding != "unconfirmed",

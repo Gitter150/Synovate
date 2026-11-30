@@ -3,104 +3,183 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#f5f6f0">
-  <title>Synovate · Synopsis review</title>
+  <meta name="theme-color" content="#070913">
+  <title>Synovate · Synopsis evaluation</title>
   <link rel="icon" type="image/png" href="/assets/synovate-logo.png">
   <link rel="stylesheet" href="/assets/style.css">
   <script type="module" src="/assets/app.js"></script>
 </head>
 <body>
-  <a class="skip" href="#main">Skip to content</a>
-  <header class="top">
-    <div class="shell bar">
-      <a class="brand" href="/">
-        <img class="logo" src="/assets/synovate-logo.png" alt="" width="44" height="44">
+  <a class="skip" id="skip-link" href="#landing-main">Skip to main content</a>
+  <div id="live-status" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+  <canvas id="neon-glyphs-canvas" aria-hidden="true"></canvas>
+
+  <!-- ░░ LANDING PAGE ░░ -->
+  <div id="landing-page" class="landing-page">
+    <nav class="landing-pill-bar" aria-label="Primary">
+      <a class="brand-pill" href="/">
+        <img src="/assets/synovate-logo.png" alt="" width="26" height="26">
         <span>Synovate</span>
       </a>
-      <nav aria-label="Workspace">
-        <button class="plain" id="queue" aria-expanded="false" aria-controls="history">Evaluations</button>
-        <a class="button" id="new-evaluation" href="/">New evaluation</a>
-      </nav>
-    </div>
-  </header>
-  <main class="shell" id="main">
-    <section class="panel" id="history" aria-label="Evaluations" hidden></section>
-    <p id="alert" class="notice" role="alert" hidden></p>
-    <section id="submit" class="view" aria-labelledby="title">
-      <header class="intro hero">
-        <p class="eyebrow">Synopsis review</p>
-        <h1 id="title">Evaluate a project synopsis</h1>
-        <p class="intro-copy">Review a proposal alongside published research and open-source projects, then examine the evidence behind the findings.</p>
-      </header>
-      <div class="grid">
-        <form class="panel flow" id="upload">
-          <h2>Submit synopsis</h2>
-          <div class="drop" id="drop">
-            <span class="upload-icon" aria-hidden="true">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M4 20h16"/></svg>
-            </span>
-            <label for="file">Choose a synopsis</label>
-            <input id="file" type="file" accept=".pdf,.docx,.txt,.md" aria-describedby="hint error">
-            <div id="hint">
-              <p>Drop a file here, or use the file picker.</p>
-              <p class="file-formats">PDF, DOCX, TXT or Markdown · Up to 8 MB</p>
-              <p>PDF and converted DOCX · Up to 3 pages</p>
-            </div>
-          </div>
-          <div id="selection" class="selection" hidden>
-            <div><strong id="filename"></strong><small id="size"></small></div>
-            <button type="button" id="remove" class="plain">Remove</button>
-          </div>
-          <p id="error" class="error" role="alert"></p>
-          <details class="constraints">
-            <summary>Team constraints <small>Optional</small></summary>
-            <label for="constraints">Available time, skills, hardware, or data access</label>
-            <textarea id="constraints" maxlength="1500" rows="3" placeholder="Example: Eight weeks and access to public data only."></textarea>
-            <label class="checkbox-row"><input type="checkbox" id="fresh"> <span>Run a fresh evaluation instead of reusing a matching completed result</span></label>
-          </details>
-          <div class="actions upload-actions">
-            <button id="start" disabled class="button primary">
-              <span>Start evaluation</span>
-              <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg>
-            </button>
-            <small>One evaluation runs at a time.</small>
-          </div>
-        </form>
-        <aside class="panel flow overview">
-          <h2>What you’ll receive</h2>
-          <ul class="features">
-            <li>
-              <span aria-hidden="true" class="feature-icon">
-                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16"/><path d="M4 12h12"/><path d="M4 18h8"/></svg>
-              </span>
-              <div><strong>Related work</strong><small>Traceable sources and claim-level comparisons.</small></div>
-            </li>
-            <li>
-              <span aria-hidden="true" class="feature-icon">
-                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4.5 4.5L19 7"/></svg>
-              </span>
-              <div><strong>Academic assessment</strong><small>Qualitative findings, feasibility, and open questions.</small></div>
-            </li>
-            <li>
-              <span aria-hidden="true" class="feature-icon">
-                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v12"/><path d="m7 11 5 5 5-5"/><path d="M4 20h16"/></svg>
-              </span>
-              <div><strong>Local reports</strong><small>Word and PDF copies with source references.</small></div>
-            </li>
-          </ul>
-          <div class="demo-link">
-            <button id="demo" class="plain accent" type="button">
-              <span>Run offline demo</span>
-              <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7"/><path d="M8 7h9v9"/></svg>
-            </button>
-            <small>Scripted sample · no provider calls</small>
-          </div>
-        </aside>
+      <div class="pill-nav-actions">
+        <button id="landing-queue-btn" class="pill-btn ghost" aria-expanded="false" aria-controls="landing-history">Evaluations</button>
+        <a class="pill-btn primary-pill" href="/extract">Start evaluation →</a>
       </div>
-    </section>
-    <section id="progress" class="view" aria-label="Evaluation progress" hidden></section>
-    <section id="results" class="view" aria-label="Evaluation report" hidden></section>
-  </main>
-  <footer class="shell footer"><span>Synovate</span><span>Local research workspace</span></footer>
+    </nav>
+
+    <section id="landing-history" class="landing-history-panel panel" hidden></section>
+
+    <main class="landing-hero" id="landing-main" tabindex="-1">
+      <!-- Left column: thesis -->
+      <div class="hero-lead">
+        <h1 class="hero-title">Synovate</h1>
+        <p class="hero-tagline">
+          Upload a project synopsis — PDF, DOCX or text — and receive a full academic evaluation
+          backed by traceable research evidence. Run the offline demo to explore a sample report.
+        </p>
+        <p id="landing-alert" class="notice warn" role="alert" hidden></p>
+        <div class="hero-actions">
+          <a id="start-eval-btn" class="cta-btn" href="/extract">Start evaluation →</a>
+          <button id="landing-demo-btn" class="cta-ghost-btn" type="button">Run offline demo ↗</button>
+        </div>
+      </div>
+
+      <!-- Right column: feature manifest -->
+      <div class="hero-manifest">
+        <p class="hero-manifest-label">What you receive</p>
+        <ul class="hero-features">
+          <li>
+            <div>
+              <strong>Related work discovery</strong>
+              <span>Traceable sources and claim-level comparisons from open research databases.</span>
+            </div>
+          </li>
+          <li>
+            <div>
+              <strong>Academic assessment</strong>
+              <span>Rubric findings, feasibility analysis, and open research questions.</span>
+            </div>
+          </li>
+          <li>
+            <div>
+              <strong>Novelty recommendations</strong>
+              <span>Grounded directions for originality, each with counter-searches.</span>
+            </div>
+          </li>
+          <li>
+            <div>
+              <strong>Downloadable reports</strong>
+              <span>Word and PDF copies with full source references ready to share.</span>
+            </div>
+          </li>
+        </ul>
+      </div>
+    </main>
+
+    <footer class="landing-footer">
+      <span class="footer-brand">Synovate</span>
+      <span>Local research workspace</span>
+    </footer>
+  </div>
+
+  <!-- ░░ EXTRACTOR PAGE ░░ -->
+  <div id="extractor-page" class="extractor-page" hidden>
+
+    <nav class="extract-pill-bar">
+      <div class="extract-pill-left">
+        <a class="pill-back" href="/">← Back</a>
+        <span class="pill-divider"></span>
+        <span class="pill-label">Evaluate</span>
+      </div>
+      <div class="extract-pill-center">
+        <a class="pill-logo-mini" href="/">
+          <img src="/assets/synovate-logo.png" alt="" width="20" height="20">
+          <span>Synovate</span>
+        </a>
+      </div>
+      <div class="extract-pill-right">
+        <button id="queue" class="pill-btn ghost" aria-expanded="false" aria-controls="history">Evaluations</button>
+        <a class="pill-btn primary-pill" id="new-evaluation" href="/extract">New evaluation</a>
+      </div>
+    </nav>
+
+    <main class="extract-main" id="main" tabindex="-1">
+      <section class="panel extract-panel" id="history" aria-label="Evaluations" hidden></section>
+      <p id="alert" class="notice extract-notice" role="alert" hidden></p>
+
+      <section id="submit" class="extract-view" aria-labelledby="extract-title">
+        <section id="active-banner" class="panel active-banner" aria-label="Active evaluations" hidden></section>
+        <div class="extract-grid">
+          <form class="glass-panel flow" id="upload">
+            <h2 id="extract-title">Submit synopsis</h2>
+            <div class="drop" id="drop">
+              <span class="upload-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+              </span>
+              <label for="file">Choose a synopsis</label>
+              <input id="file" type="file" accept=".pdf,.docx,.txt,.md" aria-describedby="hint error">
+              <div id="hint">
+                <p>Drop a file here, or use the file picker.</p>
+                <p class="file-formats">PDF, DOCX, TXT or Markdown · Up to 8 MB</p>
+                <p>PDF and converted DOCX · Up to 3 pages</p>
+              </div>
+            </div>
+            <div id="selection" class="selection" hidden>
+              <div><strong id="filename"></strong><small id="size"></small></div>
+              <button type="button" id="remove" class="plain">Remove</button>
+            </div>
+            <p id="error" class="error" role="alert"></p>
+            <details class="constraints">
+              <summary>Team constraints <small>Optional</small></summary>
+              <label for="constraints">Available time, skills, hardware, or data access</label>
+              <textarea id="constraints" maxlength="1500" rows="3" placeholder="Example: Eight weeks and access to public data only."></textarea>
+              <label class="checkbox-row"><input type="checkbox" id="fresh"> Run a fresh evaluation instead of reusing a matching completed result</label>
+            </details>
+            <div class="actions upload-actions">
+              <button id="start" disabled class="btn-primary">Start evaluation <span aria-hidden="true">→</span></button>
+              <small>Concurrent evaluations run in the background.</small>
+            </div>
+          </form>
+
+          <aside class="glass-panel flow overview">
+            <h2>Before you submit</h2>
+            <ul class="features">
+              <li>
+                <span aria-hidden="true" class="feature-icon">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+                </span>
+                <div><strong>1–3 page scope</strong><small>Keep PDFs and converted DOCX files concise. Diagrams and scans supported.</small></div>
+              </li>
+              <li>
+                <span aria-hidden="true" class="feature-icon">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                </span>
+                <div><strong>Clear method &amp; claims</strong><small>State your problem, proposed approach, and expected evaluation criteria.</small></div>
+              </li>
+              <li>
+                <span aria-hidden="true" class="feature-icon">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                </span>
+                <div><strong>Durable background queue</strong><small>Closing this tab leaves the worker running. Reopen anytime from Evaluations.</small></div>
+              </li>
+            </ul>
+            <div class="demo-link">
+              <button id="demo" class="plain accent" type="button">Run offline demo <span aria-hidden="true">↗</span></button>
+              <small>Scripted sample · no provider calls</small>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <section id="progress" class="extract-view" aria-label="Evaluation progress" hidden></section>
+      <section id="results" class="extract-view" aria-label="Evaluation report" hidden></section>
+    </main>
+
+    <footer class="extract-footer">
+      <span class="footer-brand">Synovate</span>
+      <span>Local research workspace</span>
+    </footer>
+  </div>
+
 </body>
 </html>

@@ -61,3 +61,28 @@ def test_incomplete_counter_search_keeps_verified_overlap_but_does_not_infer_nov
     result = classify("documented_difference", sources)
     assert result["status"] == "unresolved" and "outside" in result["distinction"]
     assert classify("overlap", [sources[0], {**sources[1], "status": "failed"}])["status"] == "adaptation"
+
+
+def test_counter_scholar_seed_attributed_to_originating_candidate(tmp_path):
+    store = Store(Settings(tmp_path, {}))
+    run = store.submit("cand-attr", "proposal.txt", b"Public fixture", "txt", "")
+    job = Evaluation(store, run, None)
+    queries = [{"source": "scholar", "terms": "cand query"}]
+    job.save("works:0", {"selected": []})
+    job.save("checked_analysis:0", {"comparisons": []})
+    job.save("candidate_generation", {"candidates": [{"queries": queries}, {"queries": [{"source": "scholar", "terms": "cand two"}]}]})
+    recorded = []
+
+    class Research:
+        def search(self, _, source, terms, purpose):
+            recorded.append((source, terms, purpose))
+            works = []
+            if source == "scholar" and purpose == f"counter:{run}:R2":
+                works = [{**paper("Candidate Two Seed"), "scholar": "b" * 40}]
+            return {"id": f"{purpose}:{source}:{terms}", "purpose": purpose, "source": source,
+                    "terms": terms, "status": "success", "works": works}
+
+    job.research = Research()
+    job.counter({"round": 0})
+    related = [item for item in recorded if item[0] == "related"]
+    assert related == [("related", "b" * 40, f"counter:{run}:R2")]

@@ -16,7 +16,12 @@ from .guidance import assessment_interruption, report_guidance
 from .intake import validate_upload
 from .reporting import read_artifact
 from .storage import Store, digest
-from .workflow import STAGES
+from .workflow import (
+    STAGES,
+    compute_funnel,
+    compute_refinement_summary,
+    resolve_screening_meta,
+)
 
 STATIC = Path(__file__).with_name("static")
 REPORT_TYPES = {
@@ -45,7 +50,13 @@ def status(store, run):
         coverage = db.execute(
             """SELECT name,output FROM operations WHERE evaluation=?
                                  AND (name LIKE 'search:%' OR name LIKE 'works:%'
-                                      OR name LIKE 'refinement:%' OR name='stage_history')""",
+                                      OR name='counter_works' OR name='counter_attempts'
+                                      OR name LIKE 'screening:%' OR name LIKE 'screening_meta:%'
+                                      OR name LIKE 'screening_limit:%' OR name LIKE 'input:model:screen:v3:%'
+                                      OR name LIKE 'analysis:%' OR name LIKE 'checked_analysis:%'
+                                      OR name LIKE 'comparison_findings:%' OR name='verified'
+                                      OR name LIKE 'refinement:%' OR name LIKE 'refinement_meta:%'
+                                      OR name='stage_history')""",
             (run,),
         ).fetchall()
         usage = db.execute(
@@ -64,27 +75,83 @@ def status(store, run):
             (run,),
         ).fetchone()
         owner = db.execute("SELECT owner FROM queue_slot").fetchone()[0]
-    found, inspected, stage_history, refinements = set(), 0, [], {}
+    stage_history, refinements, ref_meta_rounds = [], {}, {}
+    search_attempts, counter_attempts, works_rounds, screening_notes, counter_works = [], [], {}, [], []
+    screening_meta_rounds, screening_input_rounds, screening_limit_rounds = {}, {}, {}
+    raw_analyses, checked_analyses, finding_rounds = {}, {}, {}
+    verified_op = None
     for record in coverage:
         result = json.loads(record["output"])
-        if record["name"] == "stage_history":
+        name = record["name"]
+        if name == "stage_history":
             stage_history = result
-        elif record["name"].startswith("refinement:"):
-            refinements[int(record["name"].split(":")[1])] = result
-        elif isinstance(result, dict):
-            if "works" in result:
-                found.update(work["keys"][0] for work in result["works"])
-            if "selected" in result:
-                inspected = max(
-                    inspected,
-                    sum(
-                        bool(
-                            work.get("readme")
-                            or work.get("reading", {}).get("observations")
-                        )
-                        for work in result["selected"]
-                    ),
-                )
+        elif name.startswith("refinement:") and isinstance(result, list):
+            refinements[int(name.split(":")[1])] = result
+        elif name.startswith("refinement_meta:") and isinstance(result, dict):
+            ref_meta_rounds[int(name.split(":")[1])] = result
+        elif name == "counter_works" and isinstance(result, list):
+            counter_works = result
+        elif name == "counter_attempts" and isinstance(result, list):
+            counter_attempts = result
+        elif name.startswith("screening:") and isinstance(result, list):
+            screening_notes.extend(result)
+        elif name.startswith("screening_meta:") and isinstance(result, dict):
+            screening_meta_rounds[int(name.split(":")[1])] = result
+        elif name.startswith("input:model:screen:v3:") and isinstance(result, dict):
+            screening_input_rounds[int(name.split(":")[-1])] = result
+        elif name.startswith("screening_limit:"):
+            screening_limit_rounds[int(name.split(":")[1])] = result
+        elif name.startswith("search:") and not name.endswith(":response") and isinstance(result, dict) and "works" in result:
+            search_attempts.append(result)
+        elif name.startswith("works:") and isinstance(result, dict) and "selected" in result:
+            works_rounds[int(name.split(":")[1])] = result["selected"]
+        elif name.startswith("checked_analysis:") and isinstance(result, dict):
+            checked_analyses[int(name.split(":")[1])] = result
+        elif name.startswith("analysis:") and isinstance(result, dict):
+            raw_analyses[int(name.split(":")[1])] = result
+        elif name.startswith("comparison_findings:") and isinstance(result, list):
+            finding_rounds[int(name.split(":")[1])] = result
+        elif name == "verified" and isinstance(result, dict):
+            verified_op = result
+    attempts = list({a["id"]: a for a in [*search_attempts, *counter_attempts] if a.get("id")}.values())
+    latest_round = max(works_rounds, default=0)
+    latest_selected = works_rounds.get(latest_round, [])
+    screening_meta = resolve_screening_meta(screening_meta_rounds, screening_input_rounds, screening_limit_rounds)
+    checked_source = (
+        verified_op["analysis"]
+        if verified_op is not None and verified_op.get("round") == latest_round
+        else checked_analyses.get(latest_round)
+    )
+    comparisons_verified = checked_source is not None
+    active_comparisons = (
+        checked_source.get("comparisons", [])
+        if checked_source is not None
+        else (raw_analyses.get(latest_round) or {}).get("comparisons", [])
+    )
+    current_findings = finding_rounds.get(latest_round)
+    refinement_summary = None
+    if latest_round > 0 and (
+        latest_round in ref_meta_rounds
+        or (latest_round - 1) in raw_analyses
+        or (latest_round - 1) in checked_analyses
+    ):
+        earlier_checked = checked_analyses.get(latest_round - 1)
+        earlier_source = earlier_checked or raw_analyses.get(latest_round - 1) or {}
+        refinement_summary = compute_refinement_summary(
+            ref_meta_rounds.get(latest_round),
+            active_comparisons,
+            current_verified=comparisons_verified,
+            current_findings=current_findings,
+            earlier_comparisons=earlier_source.get("comparisons", []),
+            earlier_verified=earlier_checked is not None,
+            earlier_findings=finding_rounds.get(latest_round - 1),
+        )
+    funnel = compute_funnel(
+        attempts, latest_selected, counter_works=counter_works,
+        comparisons=active_comparisons, screening=screening_notes,
+        screening_meta=screening_meta, comparisons_verified=comparisons_verified,
+        comparison_findings=current_findings, refinement=refinement_summary,
+    )
     sequence = list(STAGES)
     loop_stages = ("discover", "acquire", "compare")
     entries_by_stage = {key: [item for item in stage_history if item["stage"] == key] for key in STAGES}
@@ -150,8 +217,9 @@ def status(store, run):
         "server_time": time.time(),
         "queue_blocked": bool(owner and owner != run),
         "pending_action": action[0] if action else None,
-        "sources_found": len(found),
-        "sources_inspected": inspected,
+        "sources_found": funnel["found"],
+        "sources_inspected": funnel["deeply_read"],
+        "funnel": funnel,
         "usage": dict(usage),
         "formats": [fmt for fmt in formats if read_artifact(store, run, fmt) is not None],
         "has_report": store.result(run, "report") is not None or bool(row["error"]),
@@ -241,16 +309,22 @@ def create_app(settings=None):
     app.mount("/assets", StaticFiles(directory=STATIC), name="assets")
 
     @app.get("/")
+    @app.get("/extract")
     def index():
         return FileResponse(STATIC / "index.html")
 
     @app.get("/api/queue")
     def queue():
         with store.db() as db:
-            rows = db.execute("""SELECT id,filename,status,created,deferred,demo FROM evaluations
+            rows = db.execute("""SELECT id,filename,status,stage,created,updated,deferred,demo FROM evaluations
                                  WHERE request_id NOT LIKE 'audit:%' AND request_id NOT LIKE 'smoke-%'
                                  ORDER BY created DESC LIMIT 40""").fetchall()
-        return [dict(row) for row in rows]
+        items = []
+        for row in rows:
+            item = dict(row)
+            item["stage_label"] = STAGES.get(item["stage"], item["stage"] or "") if item["stage"] else ""
+            items.append(item)
+        return items
 
     @app.post("/api/evaluations", status_code=201)
     def submit(

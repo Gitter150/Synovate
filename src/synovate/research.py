@@ -20,7 +20,7 @@ publication_year type language is_oa open_access.is_oa primary_location.license
 has_abstract has_fulltext is_retracted
 """.split()
 )
-PAGE_SIZE = 10
+PAGE_SIZE = 20
 OH_SEARCH = 1000
 OH_PDF = 10_000
 DOI = re.compile(r"10\.\d{4,9}/[^\s]+", re.I)
@@ -145,11 +145,12 @@ def paper(
     scholar="",
     version="",
     archive="",
+    versions=(),
 ):
     title = " ".join((title or "").split())[:400]
     if not title:
         return None
-    return dict(
+    record = dict(
         title=title,
         url=https(url),
         keys=identity(doi, identifier, url, title),
@@ -162,6 +163,9 @@ def paper(
         version=version,
         kind="paper",
     )
+    if versions:
+        record["versions"] = list(versions)
+    return record
 
 
 def normalize(source, payload):
@@ -170,6 +174,36 @@ def normalize(source, payload):
         for row in payload.get("results", []):
             loc = row.get("primary_location") or {}
             oa = row.get("best_oa_location") or {}
+            oa_page = public_paper_pdf((row.get("open_access") or {}).get("oa_url") or "")
+            raw_locations = [
+                (oa.get("pdf_url"), oa.get("landing_page_url"), oa.get("version")),
+                (loc.get("pdf_url"), loc.get("landing_page_url"), loc.get("version")),
+                *((item.get("pdf_url"), item.get("landing_page_url"), item.get("version"))
+                  for item in (row.get("locations") or []) if item),
+                (oa_page, (row.get("open_access") or {}).get("oa_url"), oa.get("version") or loc.get("version")),
+            ]
+            by_pdf = {}
+            for raw_pdf, landing, ver in raw_locations:
+                pdf_url = https(raw_pdf) if raw_pdf else ""
+                if not pdf_url:
+                    continue
+                landing_url = https(landing) if landing else ""
+                if pdf_url not in by_pdf:
+                    by_pdf[pdf_url] = {
+                        "url": landing_url or pdf_url,
+                        "pdf": pdf_url,
+                        "version": ver or "",
+                        "text": "",
+                    }
+                else:
+                    if not by_pdf[pdf_url]["version"] and ver:
+                        by_pdf[pdf_url]["version"] = ver
+                    if by_pdf[pdf_url]["url"] == pdf_url and landing_url:
+                        by_pdf[pdf_url]["url"] = landing_url
+            pdf_candidates = list(by_pdf.values())
+            primary_meta = pdf_candidates[0] if pdf_candidates else {}
+            primary_pdf = primary_meta.get("pdf", "")
+            alt_versions = pdf_candidates[1:]
             works.append(
                 paper(
                     row.get("title"),
@@ -178,8 +212,10 @@ def normalize(source, payload):
                     identifier=row.get("id"),
                     year=row.get("publication_year"),
                     text=abstract(row.get("abstract_inverted_index")),
-                    pdf=oa.get("pdf_url"),
+                    pdf=primary_pdf,
+                    version=primary_meta.get("version", ""),
                     archive=(row.get("content_urls") or {}).get("pdf"),
+                    versions=alt_versions,
                 )
             )
     elif source in ("scholar", "related"):
@@ -316,7 +352,7 @@ class Research:
                 if not re.fullmatch(r"[0-9a-f]{40}", terms):
                     raise ValueError("Invalid Semantic Scholar seed.")
                 url = f"https://api.semanticscholar.org/recommendations/v1/papers/forpaper/{terms}"
-                params = {"from": "all-cs", "limit": 5, "fields": fields}
+                params = {"from": "all-cs", "limit": 25, "fields": fields}
             else:
                 url = "https://api.semanticscholar.org/graph/v1/paper/search"
                 params = {"query": terms[:300], "limit": PAGE_SIZE, "fields": fields}
@@ -328,11 +364,11 @@ class Research:
             params = {"id_list": terms, "max_results": len(ids)}
         elif source == "arxiv":
             url, spacing, mode = "https://export.arxiv.org/api/query", 3, "bytes"
-            clean = " ".join(re.findall(r"[\w.-]+", terms)[:10])
-            if not clean:
+            keywords = re.findall(r"[A-Za-z0-9-]+", terms)[:4]
+            if not keywords:
                 raise ValueError("arXiv needs searchable terms.")
             params = {
-                "search_query": " AND ".join(f'all:"{word}"' for word in clean.split()[:5]),
+                "search_query": " AND ".join(f"(ti:{word} OR abs:{word})" for word in keywords),
                 "max_results": PAGE_SIZE,
             }
         elif source == "github":
@@ -395,12 +431,13 @@ class Research:
                 )
             except (TypeError, ValueError, SyntaxError, AttributeError, KeyError):
                 raise ProviderError("invalid_source_payload", retry=True) from None
-            incomplete = len(works) >= PAGE_SIZE or (
+            limit = 25 if source == "related" else PAGE_SIZE
+            incomplete = len(works) >= limit or (
                 isinstance(payload, dict)
                 and bool(payload.get("incomplete_results") or payload.get("next"))
             )
             submitted = {name: value for name, value in params.items() if name != "mailto"}
-            return dict(works=works[:PAGE_SIZE], truncated=incomplete, submitted=submitted), None
+            return dict(works=works[:limit], truncated=incomplete, submitted=submitted), None
 
         return self.gateway.run(
             run,
@@ -635,7 +672,7 @@ class Research:
         archive = work.get("archive", "")
         if OPENALEX_PDF.fullmatch(archive):
             public.append(archive)
-        return public[:3]
+        return public[:5]
 
     def find_supplement(self, run, url):
         match = re.fullmatch(rf"https://aclanthology\.org/({ACL_ID})(?:v\d+)?\.pdf", url)
@@ -674,7 +711,7 @@ class Research:
             if archive:
                 headers = {"Authorization": f"Bearer {secret}"}
             payload = self.transport.call(
-                "GET", url, mode="bytes", limit=8 * 1024 * 1024, headers=headers, public_pdf=True
+                "GET", url, mode="bytes", limit=16 * 1024 * 1024, headers=headers, public_pdf=True
             )
             if not payload.startswith(b"%PDF-"):
                 raise ProviderError("unexpected_paper_format")
@@ -696,7 +733,7 @@ class Research:
         return checksum
 
 
-def fuse(attempts, run, limit=15):
+def fuse(attempts, run, limit=35):
     clusters = {}
     exact = {"arxiv-id", "crossref-id", "github-id"}
     cited_attempts = {attempt["id"] for attempt in attempts if attempt.get("source") in exact}
@@ -708,6 +745,29 @@ def fuse(attempts, run, limit=15):
         if len(work["text"]) > len(item["text"]):
             item["text"] = work["text"]
             item["abstract_url"] = work.get("abstract_url") or work["url"]
+
+    def add_version(item, candidate):
+        version = {
+            **{k: v for k, v in candidate.items() if k not in ("url", "version", "pdf", "text") and v},
+            **{field: candidate.get(field, "") for field in ("url", "version", "pdf", "text")},
+        }
+        if not any(version.values()):
+            return
+        for existing in item["versions"]:
+            if (existing.get("pdf") == version.get("pdf")
+                    and existing.get("url") == version.get("url")
+                    and existing.get("version") == version.get("version")
+                    and existing.get("text") == version.get("text")):
+                return
+            if version.get("pdf") and existing.get("pdf") == version.get("pdf"):
+                if not existing.get("version") and version.get("version"):
+                    existing["version"] = version["version"]
+                if not existing.get("text") and version.get("text"):
+                    existing["text"] = version["text"]
+                if existing.get("url") == existing.get("pdf") and version.get("url"):
+                    existing["url"] = version["url"]
+                return
+        item["versions"].append(version)
 
     for attempt in attempts:
         for rank, work in enumerate(attempt["works"], 1):
@@ -722,12 +782,13 @@ def fuse(attempts, run, limit=15):
                 merged = clusters.pop(other)
                 item["keys"] = sorted(set(item["keys"] + merged["keys"]))
                 item["provenance"].extend(merged["provenance"])
-                item["versions"].extend(version for version in merged["versions"] if version not in item["versions"])
+                for version in merged["versions"]:
+                    add_version(item, version)
                 enrich(item, merged)
             item["provenance"].append({"attempt": attempt["id"], "rank": rank})
-            version = {field: work[field] for field in ("url", "version", "pdf", "text")}
-            if version not in item["versions"]:
-                item["versions"].append(version)
+            add_version(item, {field: work.get(field, "") for field in ("url", "version", "pdf", "text")})
+            for extra in work.get("versions", []):
+                add_version(item, extra)
             item["keys"] = sorted(set(item["keys"] + work["keys"]))
             enrich(item, work)
     ranks = {}

@@ -334,3 +334,155 @@ def test_unavailable_first_readme_does_not_skip_repository_inspection(tmp_path, 
     job.acquire({"round": 0})
     assert inspected == ["public/two", "public/three"]
     assert job.get("works:0")["found"] == 3
+
+
+def test_clean_digital_pdf_uses_text_first_without_rendering_images(tmp_path, monkeypatch):
+    buffer = io.BytesIO()
+    canvas = Canvas(buffer)
+    for p in range(1, 12):
+        canvas.drawString(54, 700, f"Page {p}: " + "Causal online threshold calibration using trailing median windows and split validation. " * 3)
+        canvas.showPage()
+    canvas.save()
+    digital_pdf = buffer.getvalue()
+
+    store = Store(Settings(tmp_path, {}))
+    run = store.submit("text-first", "test.txt", b"synthetic", "txt", "")
+    assert store.claim() == run
+    rendered = []
+    media = []
+
+    class Source:
+        def resolve_pdf(self, *_):
+            return ["https://arxiv.org/pdf/2401.99999"]
+
+        def fetch_pdf(self, _, url, file):
+            atomic(file, digital_pdf)
+            return digest(digital_pdf)
+
+    class Model:
+        def direct(self, _, operation, schema, task, medium, payload):
+            media.append(medium)
+            assert medium == "text"
+            return {"observations": [{
+                "page": 1,
+                "section": "Method",
+                "description": "Trailing median calibration",
+                "quotation": "Causal online threshold calibration using trailing median windows",
+                "visual": False,
+                "unknowns": [],
+            }]}
+
+    monkeypatch.setattr("synovate.reader.render_page", lambda *a, **k: rendered.append(True) or b"")
+    manifest = read_paper(run, {"id": f"{run}:w"}, Source(), Model(), store)
+    assert manifest["reading_mode"] == "text_first"
+    assert media == ["text"]  # 11 pages fits into 1 text window (<= 12) instead of 2 vision windows
+    assert rendered == []
+    assert all(p["status"] == "oriented" for p in manifest["pages"])
+    assert manifest["observations"][0]["grounding"] == "exact_text"
+
+
+def test_partial_batch_block_preserves_later_observations_and_reports_unread_pages(tmp_path):
+    from synovate.config import Blocked
+
+    buffer = io.BytesIO()
+    canvas = Canvas(buffer)
+    for p in range(1, 17):
+        canvas.drawString(54, 700, f"Decisive quote on page {p}" if p == 16 else f"Sparse p{p}")
+        canvas.showPage()
+    canvas.save()
+    raw = buffer.getvalue()
+
+    store = Store(Settings(tmp_path, {}))
+    run = store.submit("partial-merge", "test.txt", b"synthetic", "txt", "")
+    assert store.claim() == run
+
+    class Source:
+        def resolve_pdf(self, *_):
+            return ["https://arxiv.org/pdf/2401.11111"]
+
+        def fetch_pdf(self, _, url, file):
+            atomic(file, raw)
+            return digest(raw)
+
+    class Model:
+        def direct(self, _, operation, schema, task, medium, payload):
+            if "11" in task and "16" in task:
+                return {"observations": [{
+                    "page": 16, "section": "Results", "description": "Late overlap",
+                    "quotation": "Decisive quote on page 16", "visual": False, "unknowns": [],
+                }]}
+            if "6" in task and "11" in task:
+                raise Blocked("middle batch quota timeout")
+            return {"observations": [{
+                "page": 1, "section": "Intro", "description": "Opening note",
+                "quotation": "Sparse p1", "visual": False, "unknowns": [],
+            }]}
+
+    manifest = read_paper(run, {"id": f"{run}:w"}, Source(), Model(), store)
+    assert manifest["termination"] == "partial"
+    assert manifest["blocked_units"] and "middle batch quota timeout" in manifest["unread_reason"]
+    quotes = [obs["quotation"] for obs in manifest["observations"]]
+    assert "Decisive quote on page 16" in quotes
+    assert manifest["pages"][15]["status"] == "oriented"
+
+
+def test_mixed_pdf_routes_digital_and_sparse_pages_separately_with_text_digest(tmp_path, monkeypatch):
+    buffer = io.BytesIO()
+    canvas = Canvas(buffer)
+    for p in range(1, 5):
+        if p == 2:
+            canvas.drawString(54, 700, "Fig. 2")
+            canvas.rect(54, 580, 120, 70)
+        else:
+            canvas.drawString(54, 700, f"Page {p}: " + "Digital prose describing deterministic calibration bounds and evaluation metrics. " * 3)
+        canvas.showPage()
+    canvas.save()
+    raw = buffer.getvalue()
+
+    store = Store(Settings(tmp_path, {}))
+    run = store.submit("mixed", "test.txt", b"synthetic", "txt", "")
+    assert store.claim() == run
+    rendered_pages = []
+    media_seen = []
+
+    real_render = render_page
+
+    def track_render(doc, index, **kwargs):
+        rendered_pages.append(index + 1)
+        return real_render(doc, index, **kwargs)
+
+    class Source:
+        def resolve_pdf(self, *_):
+            return ["https://arxiv.org/pdf/2401.22222"]
+
+        def fetch_pdf(self, _, url, file):
+            atomic(file, raw)
+            return digest(raw)
+
+    class Model:
+        def direct(self, _, operation, schema, task, medium, payload):
+            media_seen.append(medium)
+            if medium == "pdf":
+                return {"observations": [{
+                    "page": 2, "section": "Architecture", "description": "Pipeline block diagram",
+                    "quotation": "", "visual": True, "unknowns": [],
+                }]}
+            page = 1 if "Original Page 1" in payload else 3
+            return {"observations": [{
+                "page": page, "section": "Method", "description": "Prose claim",
+                "quotation": "Digital prose describing deterministic calibration bounds", "visual": False, "unknowns": [],
+            }]}
+
+        def reason(self, run, op, schema, task, records, **kwargs):
+            return {"confirmed": ["0"], "transcription": {}, "uncertainties": []}
+
+    monkeypatch.setattr("synovate.reader.render_page", track_render)
+    manifest = read_paper(run, {"id": f"{run}:w"}, Source(), Model(), store)
+    assert manifest["reading_mode"] == "mixed"
+    assert rendered_pages == [2]
+    assert set(media_seen) == {"text", "pdf"}
+    assert "text_sha256" in manifest["pages"][0] and "image_sha256" not in manifest["pages"][0]
+    assert "image_sha256" in manifest["pages"][1]
+    ev = work_evidence([{"id": f"{run}:w", "kind": "paper", "text": "", "reading": manifest}])
+    assert any(item["access"] == "visual_observation" for item in ev)
+    assert any(item["access"] == "full_text" and item.get("text_sha256") for item in ev)

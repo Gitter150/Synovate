@@ -3,7 +3,7 @@ import unicodedata
 
 from .config import Blocked
 
-MAX_DISCOVERY_QUERIES = 7
+MAX_DISCOVERY_QUERIES = 12
 QUERY_LENGTH = 250
 PRIVATE = re.compile(
     r"https?://\S+|www\.\S+|\b[\w.+-]+@[\w.-]+\b|\b[A-Z]:\\\S+|"
@@ -102,6 +102,10 @@ def compile_plan(context, generated, citations, available, repositories=()):
                                 if fallback_parts else fallback_terms, source)
         if terms and all(FAMILY[row["source"]] != FAMILY[source] for row in paper):
             paper.append({"source": source, "terms": terms})
+    if "scholar" in available and all(FAMILY[row["source"]] != "scholar" for row in paper):
+        terms = normalize_query(fallback_parts[0] if fallback_parts else fallback_terms, "scholar")
+        if terms:
+            paper.append({"source": "scholar", "terms": terms})
     github = next((query for query in candidates if query["source"] == "github"), None)
     if not github and (terms := normalize_query(fallback_terms, "github")):
         github = {"source": "github", "terms": terms}

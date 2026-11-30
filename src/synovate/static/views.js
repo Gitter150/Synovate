@@ -271,6 +271,40 @@ export function renderProgress(root, data, action, onReport) {
   );
   side.append(stats, metaGrid);
 
+  if (data.funnel && (data.funnel.found || data.funnel.retained || Object.keys(data.funnel.platforms || {}).length)) {
+    const f = data.funnel;
+    const funnelBox = element("details", "", "evidence");
+    const fTitle = "Source funnel" + (f.shortlisted ? ` · ${f.deeply_read}/${f.shortlisted} deeply read` : "");
+    funnelBox.open = openSummaries.has(fTitle) || data.status === "running";
+    const screenedText = f.papers_screened == null
+      ? "Unavailable"
+      : `${f.papers_screened}${f.screening_basis === "deterministic_fallback" ? " (fallback)" : ""}`;
+    const comparedText = f.comparisons_status === "pending"
+      ? (f.papers_pending ? `Pending (${f.papers_pending} draft)` : "Pending")
+      : String(f.papers_compared ?? 0);
+    const fGrid = element("dl", "", "usage-grid");
+    fGrid.append(
+      stat("Unique found", f.found ?? data.sources_found),
+      stat("Retained pool", f.retained ?? 0),
+      stat("Papers screened", screenedText),
+      stat("Papers oriented", `${f.papers_oriented ?? 0} (${f.papers_complete ?? 0} full, ${f.papers_partial ?? 0} partial)`),
+      stat("Repos inspected", f.repos_inspected ?? 0),
+      stat("Verified compared", comparedText),
+      stat("PDF pages read", f.pages_oriented ?? 0),
+    );
+    funnelBox.append(element("summary", fTitle), fGrid);
+    const platEntries = Object.entries(f.platforms || {});
+    if (platEntries.length) {
+      const chips = element("div", "", "query-chips");
+      for (const [src, info] of platEntries) {
+        const suffix = info.failed ? ` (${info.failed} failed)` : "";
+        chips.append(element("span", `${src}: ${info.hits} hits / ${info.queries}q${suffix}`, "query-chip"));
+      }
+      funnelBox.append(chips);
+    }
+    side.append(funnelBox);
+  }
+
   if (data.reading_progress) {
     const pct = data.reading_progress.page_count
       ? Math.min(100, Math.round((data.reading_progress.pages_inspected / data.reading_progress.page_count) * 100))
@@ -453,10 +487,14 @@ export function renderReport(root, report, data, onProgress, action, onError) {
       const link = element("a", "", "button");
       link.href = "/api/evaluations/" + data.id + "/downloads/" + extension;
       link.download = "";
-      link.append(svgIcon(["M12 4v12", "m7 11 5 5 5-5", "M4 20h16"], 15), element("span", name));
+      const label = element("span", name);
+      link.append(svgIcon(["M12 4v12", "m7 11 5 5 5-5", "M4 20h16"], 15), label);
       link.setAttribute("aria-label", "Download " + name + " report");
       link.addEventListener("click", async (event) => {
         event.preventDefault();
+        if (link.getAttribute("aria-busy") === "true") return;
+        link.setAttribute("aria-busy", "true");
+        label.textContent = "Preparing " + name + "…";
         try {
           const response = await fetch(link.href, {signal: AbortSignal.timeout(15000)});
           if (!response.ok) throw Error("The " + name + " report is unavailable. Refresh to check export status.");
@@ -467,7 +505,12 @@ export function renderReport(root, report, data, onProgress, action, onError) {
             || "evaluation." + extension;
           download.click();
           setTimeout(() => URL.revokeObjectURL(url), 5000);
-        } catch (error) { onError(error.message); }
+        } catch (error) {
+          onError(error.message);
+        } finally {
+          link.removeAttribute("aria-busy");
+          label.textContent = name;
+        }
       });
       downloads.append(link);
     } else downloads.append(button(name + " unavailable", () => {}, "button", true));
@@ -733,6 +776,27 @@ export function renderReport(root, report, data, onProgress, action, onError) {
     }
   }
   if (!works.size) workList.append(element("p", "No related works were recorded.", "muted"));
+  const screeningByWork = new Map((report.screening || []).map((row) => [row.work, row]));
+  if (report.funnel) {
+    const f = report.funnel;
+    const screenedText = f.papers_screened == null
+      ? "Unavailable"
+      : `${f.papers_screened}${f.screening_basis === "deterministic_fallback" ? " (fallback)" : ""}`;
+    const comparedText = f.comparisons_status === "pending"
+      ? (f.papers_pending ? `Pending (${f.papers_pending} draft)` : "Pending")
+      : String(f.papers_compared ?? 0);
+    const fStrip = element("dl", "", "telemetry-strip");
+    fStrip.append(
+      stat("Unique found", f.found ?? 0),
+      stat("Retained", f.retained ?? 0),
+      stat("Papers screened", screenedText),
+      stat("Papers oriented", f.papers_oriented ?? f.deeply_read ?? 0),
+      stat("Repos inspected", f.repos_inspected ?? 0),
+      stat("Verified compared", comparedText),
+      stat("Pages read", f.pages_oriented ?? 0),
+    );
+    workList.append(fStrip);
+  }
   for (const work of works.values()) {
     const ids = [...sources.values()].filter((entry) => entry.work === work.id).map((entry) => entry.id);
     const pages = work.reading?.pages || [];
@@ -741,8 +805,13 @@ export function renderReport(root, report, data, onProgress, action, onError) {
       : work.acquisition_error ? ["Unavailable", "neutral"]
         : ids.some((id) => sources.get(id)?.access === "readme") ? ["README", "positive"] : ["Abstract", "neutral"];
     const meta = [work.kind === "repo" ? "Repository" : "Paper", work.year,
+      work.backfilled ? "Backfill" : "",
       ids.length + (ids.length === 1 ? " evidence" : " evidence")].filter(Boolean).join(" · ");
     const {row, body: node} = resultDisclosure(work.title, meta, covPill);
+    const rationale = screeningByWork.get(work.id);
+    if (rationale?.reason) {
+      node.append(element("p", "Shortlist rationale: " + rationale.reason));
+    }
     if (work.coverage || work.acquisition_error) {
       node.append(element("small", [work.coverage, work.acquisition_error].filter(Boolean).join(" · ")));
     }
@@ -753,6 +822,10 @@ export function renderReport(root, report, data, onProgress, action, onError) {
         const failed = pages.filter((p) => p.status !== "oriented").map((p) => "p." + p.page + " (" + human(p.status) + ")");
         node.append(element("small", oriented + " of " + pages.length + " pages oriented" +
           (failed.length ? " · Unread: " + failed.join(", ") : ""), "tabular"));
+      }
+      if (work.reading.alternative_failures?.length) {
+        node.append(element("small", "Attempted PDF hosts: " + work.reading.alternative_failures
+          .map((item) => docLabel(item.url) + " (" + item.reason + ")").join("; ")));
       }
       const supplement = work.reading.supplement;
       if (supplement) {
@@ -784,11 +857,19 @@ export function renderReport(root, report, data, onProgress, action, onError) {
         item.status === "potentially_original" ? "positive" : item.status === "adaptation" ? "caution" : "neutral"],
       snippet(item.mechanism, 120),
     );
-    for (const [key, title] of [["mechanism", "Mechanism"], ["motivation", "Motivation"], ["distinction", "Prior art"],
-      ["baseline", "Baseline"], ["data", "Data plan"], ["metrics", "Metrics"], ["experiment", "Experiment"],
-      ["resources", "Resources"], ["success", "Success criterion"], ["failure", "Failure condition"]]) {
-      body.append(element("h3", title), element("p", item[key]));
+    for (const [key, title] of [["mechanism", "Mechanism"], ["motivation", "Motivation"],
+      ["distinction", "Prior art"], ["experiment", "Experiment"]]) {
+      if (item[key]) body.append(element("h3", title), element("p", item[key]));
     }
+    const metadata = element("dl", "", "rec-meta");
+    for (const [key, title] of [["baseline", "Baseline"], ["data", "Data plan"], ["metrics", "Metrics"],
+      ["resources", "Resources"], ["success", "Success criterion"], ["failure", "Failure condition"]]) {
+      if (!item[key]) continue;
+      const cell = element("div");
+      cell.append(element("dt", title), element("dd", item[key]));
+      metadata.append(cell);
+    }
+    if (metadata.childElementCount) body.append(metadata);
     for (const id of item.related) {
       const work = works.get(id);
       if (work) body.append(external(work.url, work.title));
