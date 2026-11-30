@@ -429,6 +429,30 @@ function resultDisclosure(title, subtitle, status, preview = "", open = false) {
   return {row, body};
 }
 
+function improvementItem(item, rubric, attachEvidence, open = false) {
+  const row = element("details", "", "improvement-item");
+  row.open = open;
+  const summary = element("summary", "", "improvement-head");
+  const meta = element("span", "", "improvement-meta");
+  meta.append(
+    element("span", rubric?.criteria?.[item.criterion] || human(item.criterion), "improvement-criterion"),
+    resultBadge(rubricStatus[item.level] || rubricStatus.uncertain),
+  );
+  const copy = element("span", "", "improvement-copy");
+  copy.append(
+    element("span", item.change || "Suggested improvement", "improvement-title"),
+    element("span", snippet(item.reason), "improvement-preview"),
+  );
+  summary.append(meta, copy);
+  const body = element("div", "", "improvement-body");
+  const rationale = element("div", "", "improvement-rationale");
+  rationale.append(element("strong", "Why this matters"), element("p", item.reason));
+  body.append(rationale);
+  attachEvidence(body, item.evidence);
+  row.append(summary, body);
+  return row;
+}
+
 function citationCount(ids) {
   const count = new Set(ids || []).size;
   return count + (count === 1 ? " citation" : " citations");
@@ -477,10 +501,10 @@ export function renderReport(root, report, data, onProgress, action, onError) {
   const vInfo = verdictMeta[vKey] || verdictMeta.incomplete;
   const verdict = element("section", "", "panel flow verdict verdict-" + vInfo.tone);
 
-  const vTop = element("div", "", "verdict-head");
+  const outcome = element("div", "", "verdict-summary");
   const vTitleWrap = element("div", "", "verdict-title-wrap");
   vTitleWrap.append(resultBadge([vInfo.badge, vInfo.tone]), element("h2", vInfo.title));
-  vTop.append(vTitleWrap);
+  const titleRow = element("div", "", "verdict-title-row");
   const downloads = element("div", "", "actions");
   for (const [extension, name] of [["docx", "Word"], ["pdf", "PDF"]]) {
     if (data.formats.includes(extension)) {
@@ -519,24 +543,25 @@ export function renderReport(root, report, data, onProgress, action, onError) {
   if (data.status === "completed" && data.formats.length < 2) {
     downloads.append(button("Rebuild reports", (node) => action("rebuild_reports", node)));
   }
-  vTop.append(downloads);
-  verdict.append(vTop);
+  titleRow.append(vTitleWrap, downloads);
 
   const blocker = report.incomplete_reason === "operational" && report.incomplete_detail;
-  if (blocker) {
-    verdict.append(element("p", `The workflow could not finish a required verification. ${blocker}`, "notice warn"));
-  }
-  verdict.append(element("p", review?.reason || report.issue || "A supported verdict is unavailable.", "verdict-reason"));
-
   const judgments = review?.judgments || [];
   const comparisons = report.comparisons || [];
   const comparisonsResolved = comparisons.filter((item) => item.relationship && item.relationship !== "unknown").length;
 
-  // At-a-glance scorecard inside the verdict card so the entire diagnosis reads in 2 seconds
+  const diagnosis = element("div", "", "verdict-diagnosis");
+  if (blocker) diagnosis.append(element("p", `The workflow could not finish a required verification. ${blocker}`, "notice warn"));
+  diagnosis.append(element("p", review?.reason || report.issue || "A supported verdict is unavailable.", "verdict-reason"));
+  outcome.append(titleRow, diagnosis);
+  verdict.append(outcome);
+
+  // Keep rubric outcomes beside the verdict so the review can be scanned as one unit.
   if (judgments.length) {
+    verdict.classList.add("verdict-with-rubric");
     const pulse = element("div", "", "verdict-pulse");
     const stripLabel = element("div", "", "pulse-label");
-    stripLabel.append(element("small", "Criterion scorecard (click to inspect)"),
+    stripLabel.append(element("h3", "Rubric snapshot"),
       element("small", data.sources_inspected + " inspected · " + comparisonsResolved + "/" + comparisons.length + " comparisons verified", "tabular"));
     pulse.append(stripLabel);
     const pills = element("div", "", "criterion-pills");
@@ -545,7 +570,7 @@ export function renderReport(root, report, data, onProgress, action, onError) {
       const chip = element("a", "", "criterion-pill tone-" + tone);
       chip.href = "#rubric";
       chip.append(element("span", report.rubric?.criteria?.[item.criterion] || human(item.criterion), "criterion-pill-name"),
-        element("span", statusLabel, "criterion-pill-state"));
+        resultBadge([statusLabel, tone]));
       pills.append(chip);
     }
     pulse.append(pills);
@@ -556,15 +581,18 @@ export function renderReport(root, report, data, onProgress, action, onError) {
   const nav = element("nav", "", "report-nav");
   nav.setAttribute("aria-label", "Report sections");
   const stack = element("div", "", "blocks");
+  const workspace = element("div", "", "report-workspace");
+  const leftCol = element("div", "", "report-col");
+  const rightCol = element("div", "", "report-col");
   const sections = {};
   const guidance = report.guidance || {};
   const actionsCount = (guidance.academic_actions || []).length;
   const order = [
     ["improvements", actionsCount ? `Improvements (${actionsCount})` : "Improvements", "Academic improvement suggestions"],
     ["rubric", "Rubric findings", "Academic and feasibility findings"],
-    ["related", `Related work (${comparisonsResolved}/${comparisons.length})`, "Related work and comparisons"],
     ["recommendations", "Novelty", "Novelty recommendations"],
     ["proposal", "Proposal", "Proposal interpretation"],
+    ["related", `Related work (${comparisonsResolved}/${comparisons.length})`, "Related work and comparisons"],
     ["coverage", "Scope & logs", "Search coverage and limitations"],
   ];
   for (const [id, text, title] of order) {
@@ -572,18 +600,29 @@ export function renderReport(root, report, data, onProgress, action, onError) {
     link.href = "#" + id;
     nav.append(link);
     sections[id] = panel(title, id);
-    stack.append(sections[id]);
+    if (id === "improvements") sections[id].classList.add("improvements-panel");
+    if (id === "related") sections[id].classList.add("panel-wide");
   }
+  leftCol.append(sections.improvements, sections.recommendations, sections.proposal, sections.coverage);
+  rightCol.append(sections.rubric);
+  workspace.append(leftCol, rightCol);
+  stack.append(workspace, sections.related);
   root.append(nav, stack);
   const {proposal, related, rubric, improvements, recommendations, coverage} = sections;
 
   // 1. Academic improvements
+  if (actionsCount) {
+    const summary = element("div", "", "improvement-summary");
+    const level = guidance.academic_actions.some((item) => item.level === "substantial_defect")
+      ? "critical" : "caution";
+    summary.append(
+      resultBadge([actionsCount + (actionsCount === 1 ? " suggested change" : " suggested changes"), level]),
+      element("p", "Each suggestion is linked to a rubric criterion and its supporting evidence."),
+    );
+    improvements.append(summary);
+  }
   for (const item of guidance.academic_actions || []) {
-    const {row, body} = resultDisclosure(item.change,
-      report.rubric?.criteria?.[item.criterion], rubricStatus[item.level], snippet(item.reason), !hadContent);
-    body.append(element("p", item.reason));
-    attach(body, item.evidence);
-    improvements.append(row);
+    improvements.append(improvementItem(item, report.rubric, attach, !hadContent));
   }
   if (!actionsCount) {
     improvements.append(element("p", review?.verdict === "acceptable"
